@@ -54,6 +54,15 @@
           <label for="sample_id">Sample ID</label>
           <input type="text" id="sample_id" name="sample_id" required value="sample-1">
         </div>
+        <div class="field">
+          <label for="tissue">Tissue (optional)</label>
+          <input type="text" id="tissue" name="tissue" list="tissue-options" placeholder="e.g. brain, liver, lymph node, tumor">
+          <datalist id="tissue-options">
+            <option value="brain"><option value="blood"><option value="lymph node"><option value="liver">
+            <option value="skin"><option value="breast"><option value="lung"><option value="intestine">
+            <option value="kidney"><option value="tumor">
+          </datalist>
+        </div>
 
         <div class="form-row">
           <div class="field">

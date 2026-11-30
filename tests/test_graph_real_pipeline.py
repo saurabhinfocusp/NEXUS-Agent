@@ -191,5 +191,11 @@ def test_real_analyst_spatial_biology_chain_end_to_end():
     from nexus_agent.agents.biology import EnrichmentClaim
 
     biology_message = next(m for m in result["history"] if m.from_agent == AgentName.BIOLOGY)
-    biology_claims = [EnrichmentClaim.model_validate(c) for c in biology_message.payload["claims"]]
-    assert biology_claims
+    # Synthetic GENE<i> names match no real gene set, so a correct run
+    # reports no significant pathway (or, with the backends unreachable, its
+    # placeholder); either way every claim validates and enrichment ran on
+    # niche markers, not on whole-sample variable genes.
+    for c in biology_message.payload["claims"]:
+        EnrichmentClaim.model_validate(c)
+    assert biology_message.payload["analysis"]["source"] == "spatial niches"
+    assert spatial_message.payload["analysis"]["niches"]

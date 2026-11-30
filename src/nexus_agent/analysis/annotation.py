@@ -1,0 +1,280 @@
+"""Marker-based cell-type annotation of groups (clusters or niches).
+
+Each candidate cell type (`cell_markers.json`, narrowed by tissue) is scored
+in every cell as the mean of its *measured* canonical markers, each z-scored
+across cells. A group is named after the type with the highest mean score
+when all of these hold:
+
+- the type has at least `MIN_MEASURED_MARKERS` markers in the panel;
+- the group's score is at least `MIN_GROUP_SCORE` standard deviations above
+  the sample mean, and beats the runner-up by `MIN_MARGIN`;
+- the group's cells score higher than all other cells (one-sided Wilcoxon
+  rank-sum, BH-adjusted across groups, < `ANNOTATION_MAX_FDR`);
+- at least one of the type's markers is itself a significant marker of the
+  group (`analysis/markers.py`) -- the evidence genes shown in the report.
+
+Otherwise the group stays unassigned: a panel may not measure a type's
+markers, or the group is a mixture.
+
+Score-based rather than marker-overlap based: a targeted panel measures two
+or three canonical markers per type, too few for an over-representation
+test to reach significance even when the cluster obviously is that type.
+
+Confidence is bootstrap agreement: the group's cells are resampled
+(`N_BOOTSTRAP` times, with replacement) and the call recomputed; the
+confidence is the share of resamples that give the same type and still
+clear the score thresholds. It measures how robust the call is, and is not
+derived from the p-value.
+
+Mouse samples match the human-style marker symbols by case
+(`analysis/species.py`). Thresholds are new engineering values.
+"""
+
+from __future__ import annotations
+
+import json
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+
+from nexus_agent.analysis.enrichment import benjamini_hochberg
+from nexus_agent.analysis.species import symbol_key
+
+_MARKERS_PATH = Path(__file__).parent / "cell_markers.json"
+ANNOTATION_MAX_FDR = 0.05
+MIN_MEASURED_MARKERS = 2
+MIN_GROUP_SCORE = 0.5
+MIN_MARGIN = 0.2
+N_BOOTSTRAP = 50
+UNASSIGNED = "Unassigned"
+
+
+@lru_cache(maxsize=1)
+def _database() -> dict:
+    return json.loads(_MARKERS_PATH.read_text())
+
+
+def normalize_tissue(tissue: str | None) -> str | None:
+    if not tissue:
+        return None
+    key = tissue.strip().lower()
+    aliases = {"hypothalamus": "brain", "cortex": "brain", "hippocampus": "brain", "cerebellum": "brain", "pbmc": "blood"}
+    return aliases.get(key, key)
+
+
+def known_tissues() -> list[str]:
+    return sorted(_database()["tissues"])
+
+
+def candidate_types(tissue: str | None) -> dict[str, list[str]]:
+    """`{cell_type: markers}` for the tissue (every type when unknown)."""
+    db = _database()
+    compartments = db["tissues"].get(normalize_tissue(tissue) or "", list(db["compartments"]))
+    out: dict[str, list[str]] = {}
+    for compartment in compartments:
+        out.update(db["compartments"][compartment])
+    return out
+
+
+def expected_types(tissue: str | None) -> set[str] | None:
+    """Types plausible for the tissue, or None when the tissue is unknown
+    (nothing can be ruled out)."""
+    if normalize_tissue(tissue) not in _database()["tissues"]:
+        return None
+    return set(candidate_types(tissue))
+
+
+def _dense(x) -> np.ndarray:
+    return np.asarray(x.toarray() if hasattr(x, "toarray") else x, dtype=np.float64)
+
+
+def type_scores(adata, tissue: str | None) -> tuple[dict[str, np.ndarray], dict[str, list[str]]]:
+    """Per-cell score of each type with enough measured markers, and the
+    measured markers (sample spelling) behind each."""
+    index = {symbol_key(g): i for i, g in enumerate(adata.var_names)}
+    scores: dict[str, np.ndarray] = {}
+    measured: dict[str, list[str]] = {}
+    for cell_type, genes in candidate_types(tissue).items():
+        cols = sorted({index[symbol_key(g)] for g in genes if symbol_key(g) in index})
+        if len(cols) < MIN_MEASURED_MARKERS:
+            continue
+        x = _dense(adata.X[:, cols])
+        sd = x.std(axis=0)
+        keep = sd > 0
+        if keep.sum() < MIN_MEASURED_MARKERS:
+            continue
+        z = (x[:, keep] - x[:, keep].mean(axis=0)) / sd[keep]
+        scores[cell_type] = z.mean(axis=1)
+        measured[cell_type] = [str(adata.var_names[c]) for c, k in zip(cols, keep) if k]
+    return scores, measured
+
+
+def _call(means: dict[str, float]) -> tuple[str | None, str | None]:
+    """Best and runner-up type if the best clears the score thresholds."""
+    ranked = sorted(means.items(), key=lambda kv: -kv[1])
+    if not ranked:
+        return None, None
+    best, best_score = ranked[0]
+    runner = ranked[1] if len(ranked) > 1 else (None, -np.inf)
+    if best_score < MIN_GROUP_SCORE or best_score - runner[1] < MIN_MARGIN:
+        return None, runner[0]
+    return best, runner[0]
+
+
+def annotate_groups(
+    adata, groupby: str, markers: dict[str, list[dict]], tissue: str | None, *, seed: int = 0
+) -> dict[str, dict]:
+    """`{group: {"cell_type", "fdr", "score", "evidence_genes", "confidence",
+    "runner_up", "measured_markers"}}`. `markers`: each group's significant
+    markers (`analysis/markers.py`)."""
+    from scipy.stats import mannwhitneyu
+
+    labels = adata.obs[groupby].astype(str).to_numpy()
+    groups = sorted(set(labels))
+    scores, measured = type_scores(adata, tissue)
+    rng = np.random.default_rng(seed)
+
+    def unassigned(**extra) -> dict:
+        return {
+            "cell_type": UNASSIGNED,
+            "fdr": None,
+            "score": None,
+            "evidence_genes": [],
+            "confidence": None,
+            "runner_up": None,
+            "measured_markers": measured,
+            **extra,
+        }
+
+    if not scores:
+        return {g: unassigned() for g in groups}
+
+    calls: dict[str, dict] = {}
+    pending: list[tuple[str, str, float]] = []  # (group, type, p)
+    for group in groups:
+        in_group = labels == group
+        if in_group.sum() < 2 or (~in_group).sum() < 2:
+            calls[group] = unassigned()
+            continue
+        means = {t: float(s[in_group].mean()) for t, s in scores.items()}
+        best, runner = _call(means)
+        if best is None:
+            calls[group] = unassigned(runner_up=runner)
+            continue
+        group_markers = {symbol_key(m["gene"]) for m in markers.get(group, [])}
+        evidence = sorted(g for g in measured[best] if symbol_key(g) in group_markers)
+        if not evidence:
+            calls[group] = unassigned(runner_up=best)
+            continue
+        p = float(mannwhitneyu(scores[best][in_group], scores[best][~in_group], alternative="greater").pvalue)
+
+        idx = np.flatnonzero(in_group)
+        agree = 0
+        for _ in range(N_BOOTSTRAP):
+            sample = rng.choice(idx, size=idx.size, replace=True)
+            again, _r = _call({t: float(s[sample].mean()) for t, s in scores.items()})
+            agree += again == best
+        calls[group] = {
+            "cell_type": best,
+            "fdr": None,
+            "score": means[best],
+            "evidence_genes": evidence,
+            "confidence": agree / N_BOOTSTRAP,
+            "runner_up": runner,
+            "measured_markers": measured,
+        }
+        pending.append((group, best, p))
+
+    if pending:
+        fdr = benjamini_hochberg([p for _, _, p in pending])
+        for (group, _type, _p), q in zip(pending, fdr):
+            if q >= ANNOTATION_MAX_FDR:
+                calls[group] = unassigned(runner_up=calls[group]["cell_type"])
+            else:
+                calls[group]["fdr"] = float(q)
+    return calls
+
+
+# Over-clustering for annotation: clusters only need to be pure, since
+# clusters given the same type are reported together. k grows with the
+# square root of the cell count, clamped. New engineering values.
+MIN_ANNOTATION_CLUSTERS = 2
+MAX_ANNOTATION_CLUSTERS = 20
+CELLS_PER_CLUSTER_SCALE = 5
+MIN_CELLS_FOR_ANNOTATION = 6
+STABLE_MARKER_FRACTION = 0.6
+# A cell whose cluster could not be named: "unknown", not "confident".
+UNASSESSED_CONFIDENCE = 0.5
+
+
+def annotation_cluster_count(n_cells: int) -> int:
+    k = int(round((n_cells / CELLS_PER_CLUSTER_SCALE) ** 0.5))
+    return max(MIN_ANNOTATION_CLUSTERS, min(MAX_ANNOTATION_CLUSTERS, k, n_cells // 3))
+
+
+def annotate_cells(adata, tissue: str | None) -> tuple[list[str | None], np.ndarray, list[dict], list[str]]:
+    """Expression-only cell typing: over-cluster on expression PCs, find
+    each cluster's markers (with bootstrap stability), name it from
+    canonical marker scores (`annotate_groups`).
+
+    Returns `(cell_types, confidences, clusters, reasoning)`; a cell's type
+    is None when its cluster stayed unassigned. Expects log-normalized
+    `adata.X`. Single-modality, so callers must mark the claims provisional
+    (Art. V §1)."""
+    from nexus_agent.analysis.markers import marker_stability, rank_markers
+    from nexus_agent.analysis.spatial_domains import _kmeans, _pcs
+
+    n = adata.n_obs
+    if n < MIN_CELLS_FOR_ANNOTATION:
+        return [None] * n, np.full(n, UNASSESSED_CONFIDENCE), [], [
+            f"only {n} cell(s); too few to cluster and annotate"
+        ]
+
+    k = annotation_cluster_count(n)
+    labels = _kmeans(_pcs(adata), k)
+    work = adata.copy()
+    work.obs["_cluster"] = [f"cluster_{c}" for c in labels]
+    raw = rank_markers(work, "_cluster")
+    stability = marker_stability(work, "_cluster", raw)
+    markers = {
+        g: [{**m, "stability": stability.get(g, {}).get(m["gene"], 0.0)} for m in ms] for g, ms in raw.items()
+    }
+    calls = annotate_groups(work, "_cluster", markers, tissue)
+
+    cell_types: list[str | None] = []
+    confidences = np.full(n, UNASSESSED_CONFIDENCE)
+    for i, c in enumerate(work.obs["_cluster"]):
+        call = calls.get(c)
+        if call and call["cell_type"] != UNASSIGNED:
+            cell_types.append(call["cell_type"])
+            confidences[i] = call["confidence"]
+        else:
+            cell_types.append(None)
+
+    clusters = []
+    for name in sorted(set(work.obs["_cluster"]), key=lambda s: int(s.split("_")[1])):
+        call = calls.get(name) or {"cell_type": UNASSIGNED, "fdr": None, "evidence_genes": [], "confidence": None}
+        clusters.append(
+            {
+                "cluster": name,
+                "n_cells": int((work.obs["_cluster"] == name).sum()),
+                "cell_type": call["cell_type"],
+                "fdr": call["fdr"],
+                "score": call.get("score"),
+                "evidence_genes": call["evidence_genes"],
+                "confidence": call["confidence"],
+                "runner_up": call.get("runner_up"),
+                "markers": markers.get(name, []),
+            }
+        )
+    named = sum(1 for t in cell_types if t)
+    reasoning = [
+        f"expression-only annotation: KMeans into {k} clusters on expression PCs; each cluster named after the "
+        f"canonical-marker score (tissue: {tissue or 'unspecified, all types'}) that is >= {MIN_GROUP_SCORE} SD "
+        f"above the sample, beats the runner-up by {MIN_MARGIN}, is significant vs other cells (BH FDR < "
+        f"{ANNOTATION_MAX_FDR}) and is backed by >= 1 significant marker; {named}/{n} cells named; confidence = "
+        f"share of {N_BOOTSTRAP} bootstrap resamples giving the same call",
+        "types: " + ", ".join(f"{c['cluster']}={c['cell_type']} ({c['n_cells']})" for c in clusters),
+    ]
+    return cell_types, confidences, clusters, reasoning

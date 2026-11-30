@@ -137,6 +137,9 @@ function initUploadForm() {
     const expressionInput = document.getElementById("expression");
     const formData = new FormData();
     formData.append("sample_id", sampleId);
+    // Optional: picks candidate cell types and enables the plausibility check.
+    const tissue = document.getElementById("tissue").value.trim();
+    if (tissue) formData.append("tissue", tissue);
     formData.append("image", imageInput.files[0]);
     for (const file of expressionInput.files) {
       formData.append("expression", file);

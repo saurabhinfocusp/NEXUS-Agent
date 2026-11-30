@@ -67,3 +67,17 @@ class AnalyticalGoal(BaseModel):
     # their input) -- plan_subtasks() no-ops rather than erroring otherwise.
     run_spatial_analysis: bool = False
     run_enrichment_analysis: bool = False
+    # Sample context, both optional. `tissue` selects the candidate cell
+    # types for marker annotation (analysis/annotation.py) and what Critic's
+    # plausibility check treats as expected; `species` overrides the
+    # detection from gene-symbol style (analysis/species.py).
+    tissue: str | None = None
+    species: Literal["human", "mouse"] | None = None
+
+
+def goal_context(state) -> tuple[str | None, str | None]:
+    """`(tissue, species override)` from a run state's goal, if any."""
+    goal = state.get("goal") if hasattr(state, "get") else None
+    if goal is None:
+        return None, None
+    return getattr(goal, "tissue", None), getattr(goal, "species", None)

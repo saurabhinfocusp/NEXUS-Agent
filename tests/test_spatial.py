@@ -18,6 +18,20 @@ from nexus_agent.agents.spatial import SpatialClaim, spatial_node
 from nexus_agent.shared.schemas import AgentName
 
 
+@pytest.fixture(autouse=True)
+def _no_object_store(monkeypatch):
+    """The real path uploads its spatial map best-effort; keep fast tests
+    off any running MinIO and record what would have been uploaded."""
+    uploads: dict[str, bytes] = {}
+
+    def fake_put_bytes(key, data):
+        uploads[key] = data
+        return f"s3://fake/{key}"
+
+    monkeypatch.setattr("nexus_agent.data.object_store.put_bytes", fake_put_bytes)
+    return uploads
+
+
 def _base_state(**overrides):
     run_id, task_id, trace_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     state = dict(
@@ -158,3 +172,80 @@ def test_real_path_without_any_coordinates_fails_with_an_actionable_error(monkey
 
     with pytest.raises(ValueError, match="no obsm\\['spatial'\\] coordinates and no image"):
         spatial_node(_base_state(expression_uri="s3://fake-bucket/expr.h5ad"))
+
+
+def test_morans_i_finds_a_spatial_gene_wherever_it_sits_in_the_gene_list(monkeypatch):
+    """Moran's I used to be computed for only the first 20 genes in file
+    order, so a real spatially variable gene later in the list was never
+    tested. Put one at column 35 of 40 and require it to be reported first.
+    """
+    rng = np.random.default_rng(0)
+    n_cells, n_genes, patterned = 60, 40, 35
+    coords = rng.random((n_cells, 2)) * 100
+    counts = rng.poisson(5, size=(n_cells, n_genes)).astype(np.float32)
+    counts[:, patterned] = rng.poisson(1 + coords[:, 0])  # a smooth left-to-right gradient
+    adata = AnnData(
+        X=counts,
+        obs=pd.DataFrame(index=[f"cell_{i}" for i in range(n_cells)]),
+        var=pd.DataFrame(index=[f"GENE{i}" for i in range(n_genes)]),
+    )
+    adata.obsm["spatial"] = coords
+    monkeypatch.setattr("nexus_agent.data.object_store.get_anndata", lambda uri: adata)
+
+    envelope = spatial_node(_base_state(expression_uri="s3://fake-bucket/expr.h5ad"))["history"][0]
+
+    stat = envelope.payload["claims"][0]["supporting_stat"]
+    assert stat["moran_i_top_gene"]["gene"] == f"GENE{patterned}"
+    assert len(stat["moran_i_top_genes"]) == 10
+    assert any(f"GENE{patterned}" in line and "Moran's I" in line for line in envelope.payload["reasoning"])
+
+
+def _structured_adata(n_regions: int = 3, n_per_region: int = 30) -> AnnData:
+    rng = np.random.default_rng(3)
+    n_genes = 10 * n_regions
+    blocks, coords = [], []
+    for r in range(n_regions):
+        x = rng.poisson(3, size=(n_per_region, n_genes)).astype(np.float32)
+        x[:, 10 * r : 10 * r + 10] += 25
+        blocks.append(x)
+        coords.append(rng.random((n_per_region, 2)) * 10 + np.array([r * 100.0, 0.0]))
+    adata = AnnData(
+        X=np.vstack(blocks),
+        obs=pd.DataFrame(index=[f"cell_{i}" for i in range(n_regions * n_per_region)]),
+        var=pd.DataFrame(index=[f"GENE{i}" for i in range(n_genes)]),
+    )
+    adata.obsm["spatial"] = np.vstack(coords)
+    return adata
+
+
+def test_niche_analysis_reports_domains_markers_stability_and_controls(monkeypatch, _no_object_store):
+    adata = _structured_adata()
+    monkeypatch.setattr("nexus_agent.data.object_store.get_anndata", lambda uri: adata)
+
+    envelope = spatial_node(_base_state(expression_uri="s3://fake-bucket/expr.h5ad"))["history"][0]
+    analysis = envelope.payload["analysis"]
+
+    assert analysis["n_niches"] == 3  # chosen from the data, not fixed at 4
+    assert analysis["spatially_structured"] is True
+    assert analysis["stability_ari"] > 0.9
+    assert len(analysis["niches"]) == 3
+    for niche in analysis["niches"]:
+        assert niche["markers"], "every program-defined niche has markers"
+        assert all(m["padj"] < 0.05 and 0.0 <= m["stability"] <= 1.0 for m in niche["markers"])
+        assert 0.0 <= niche["confidence"] <= 1.0
+    assert analysis["map_uri"].startswith("s3://fake/spatial/")
+    assert any(data.startswith(b"\x89PNG") for data in _no_object_store.values())
+    assert any("ligand-receptor analysis unavailable" in line for line in envelope.payload["reasoning"])
+    assert envelope.confidence > 0.8
+
+
+def test_sections_are_analysed_separately(monkeypatch):
+    adata = _structured_adata()
+    adata.obs["batch"] = ["s1", "s2"] * (adata.n_obs // 2)
+    monkeypatch.setattr("nexus_agent.data.object_store.get_anndata", lambda uri: adata)
+
+    envelope = spatial_node(_base_state(expression_uri="s3://fake-bucket/expr.h5ad"))["history"][0]
+
+    assert envelope.payload["analysis"]["n_sections"] == 2
+    assert any("graph built per section" in line for line in envelope.payload["reasoning"])
+    assert any("co_occurrence skipped" in line for line in envelope.payload["reasoning"])

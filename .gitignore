@@ -26,6 +26,9 @@ venv/
 *.ome.tiff
 *.ome.tif
 checkpoints/
+# scripts/download_hest_sample.py's and scripts/run_example.py's default output
+/hest_data/
+/examples_out/
 
 # Docker volumes (if any bind-mounted locally)
 .docker/

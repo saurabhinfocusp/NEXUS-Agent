@@ -43,6 +43,10 @@ uvicorn nexus_agent.webapp.api:app --reload
 # at /review under the webapp above)
 uvicorn nexus_agent.review.api:app --reload
 
+# Score niches/cell-type annotation against the Squidpy datasets' published
+# labels, beside the previous method (no infra or network needed)
+python scripts/run_benchmark.py --output examples_out/benchmark.json
+
 # Fetch one real HEST-1k sample (image + .h5ad) to exercise the real
 # pipeline path instead of the synthetic stub (needs a HF token, see the
 # script's docstring)
@@ -166,6 +170,32 @@ Critic builds evidence for every claim producer's latest claims on a
 report — keep those two in step, or evidence gets stored under ids the
 report never looks up. Heatmap/SHAP apply to Analyst's per-cell claims
 only; Spatial/Biology claims get the literature artifact.
+
+### Expression-side statistics live in `analysis/`
+
+Species detection, per-section spatial graphs, markers with bootstrap
+stability, spatial domains, panel-aware enrichment, marker-based
+annotation, ligand-receptor and Critic's plausibility review are plain
+functions in `analysis/`, called by the agents and by
+`benchmark/spatial_benchmark.py` alike -- change behaviour there, not by
+special-casing an agent, or the benchmark stops measuring what runs.
+
+- Spatial, Biology and expression-only Analyst put their group-level
+  results in `payload["analysis"]` / `payload["annotation"]`;
+  `report/findings.py` builds the report body from those (plus Critic's
+  `payload["plausibility"]`), and collapses per-claim entries below.
+- Biology claim ids are `<group>:<term>` (the same term can be enriched in
+  several niches); its input is Spatial's niche markers when Spatial ran.
+- A multi-section sample is detected by obs column *name*
+  (`analysis/sections.py::SECTION_KEY_CANDIDATES`), never from cluster
+  labels; `spatial_knn_graph` builds one graph per section.
+- Enrichment confidence is bootstrap stability of the term's genes and the
+  background is the measured genes. Don't reintroduce `1 - p` confidence or
+  whole-genome backgrounds: on a targeted panel they report the panel's
+  design as biology.
+- `tests/conftest.py` makes OmniPath (ligand-receptor pairs) fail in every
+  non-integration test; Enrichr libraries are mocked through
+  `analysis.enrichment.fetch_library`, which is `lru_cache`d per process.
 
 ### Real vs. stub dual path
 
