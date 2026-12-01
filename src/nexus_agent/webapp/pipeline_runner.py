@@ -109,6 +109,7 @@ def run_pipeline_job(
     run_spatial_analysis: bool = False,
     run_enrichment_analysis: bool = False,
     question: str | None = None,
+    tissue: str | None = None,
 ) -> None:
     mark_running(dsn, run_id)
     try:
@@ -117,6 +118,7 @@ def run_pipeline_job(
             modalities=["image", "expression"],
             run_spatial_analysis=run_spatial_analysis,
             run_enrichment_analysis=run_enrichment_analysis,
+            tissue=tissue,
         )
         goal, out_of_scope = _apply_question(goal, question, run_id)
         initial_state = {

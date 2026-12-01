@@ -121,7 +121,44 @@ def _report_node(state: RunState) -> dict:
             }
 
     report = render_report(state["run_id"], state["task_id"], report_claims, evidence_by_claim_id)
-    return {"report_html": render_report_html(report, narrative_html=_narrative_html(report))}
+    return {
+        "report_html": render_report_html(
+            report, narrative_html=_narrative_html(report), findings_html=_findings_html(state)
+        )
+    }
+
+
+def _findings_html(state: RunState) -> str:
+    """The finding-based report body (`report/findings.py`) from the latest
+    payload of each claim producer and Critic's plausibility review, with
+    Spatial's map inlined. Best effort: on failure the report keeps its
+    per-claim entries and the failure is logged."""
+    try:
+        from nexus_agent.report.findings import findings_context, render_findings_html
+
+        def _payload(agent):
+            message = latest_message_from(state, agent)
+            return message.payload if message is not None else None
+
+        ctx = findings_context(
+            analyst_payload=_payload(AgentName.ANALYST),
+            spatial_payload=_payload(AgentName.SPATIAL),
+            biology_payload=_payload(AgentName.BIOLOGY),
+            critic_payload=_payload(AgentName.CRITIC),
+        )
+        map_png = None
+        map_uri = ctx["spatial"].get("map_uri")
+        if map_uri:
+            try:
+                from nexus_agent.data.object_store import get_bytes
+
+                map_png = get_bytes(map_uri)
+            except Exception:
+                logger.warning("could not fetch the spatial map %s", map_uri, exc_info=True)
+        return render_findings_html(ctx, map_png=map_png)
+    except Exception:
+        logger.warning("could not build report findings for run %s", state.get("run_id"), exc_info=True)
+        return ""
 
 
 def _narrative_html(report) -> str:

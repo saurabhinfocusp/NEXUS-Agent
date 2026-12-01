@@ -93,6 +93,9 @@ async def create_pipeline_run(
     # Free-text question. Only read when LLM_INTAKE_ENABLED is set, where it
     # can switch on the opt-in analyses it calls for (webapp/pipeline_runner.py).
     question: str | None = Form(None),
+    # Tissue of origin, optional: selects candidate cell types for marker
+    # annotation and what Critic's plausibility check treats as expected.
+    tissue: str | None = Form(None),
 ) -> dict:
     if not image.filename:
         raise HTTPException(status_code=400, detail="image file is missing a filename")
@@ -136,6 +139,7 @@ async def create_pipeline_run(
         run_spatial_analysis=run_spatial_analysis,
         run_enrichment_analysis=run_enrichment_analysis,
         question=question,
+        tissue=(tissue or "").strip() or None,
     )
     return {"run_id": str(run_id), "status": "pending"}
 

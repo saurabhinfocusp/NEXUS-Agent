@@ -323,6 +323,34 @@ def _generate_evidence_bundles(state: RunState) -> None:
             logger.warning("could not store evidence bundle for claim %s", claim_id, exc_info=True)
 
 
+def _plausibility_review(state: RunState) -> dict | None:
+    """Advisory plausibility/consistency flags over every claim producer's
+    latest output (`analysis/plausibility.py`). Real path only; a failure is
+    logged and leaves the report without flags, never fails the run."""
+    if not state.get("expression_uri"):
+        return None
+    try:
+        from nexus_agent.analysis.plausibility import review
+        from nexus_agent.shared.schemas import goal_context
+
+        def _payload(agent):
+            message = latest_message_from(state, agent)
+            return message.payload if message is not None else None
+
+        tissue, _species = goal_context(state)
+        return review(
+            analyst_payload=_payload(AgentName.ANALYST),
+            spatial_payload=_payload(AgentName.SPATIAL),
+            biology_payload=_payload(AgentName.BIOLOGY),
+            tissue=tissue,
+            image_used=bool(state.get("image_uri")) and AgentName.VISION in state.get("subtask_plan", []),
+        )
+    except Exception:
+        logger.warning("plausibility review failed for run %s", state.get("run_id"), exc_info=True)
+        return None
+
+
+
 def critic_node(state: RunState) -> dict:
     reviewed = state["history"][-1]  # the agent output under review
     forced = state.get("force_verdict")
@@ -376,6 +404,13 @@ def critic_node(state: RunState) -> dict:
 
     if verdict == Verdict.PASS and reviewed.from_agent in CLAIM_PRODUCERS:
         _generate_evidence_bundles(state)
+        plausibility = _plausibility_review(state)
+        if plausibility is not None:
+            payload["plausibility"] = plausibility
+            if plausibility["flags"]:
+                reasoning.append(
+                    f"{len(plausibility['flags'])} plausibility flag(s) recorded for the report (advisory)"
+                )
 
     envelope = build_envelope(
         state,

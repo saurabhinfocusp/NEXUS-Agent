@@ -31,8 +31,19 @@ def spatial_knn_graph(adata: ad.AnnData, *, k: int = 6) -> ad.AnnData:
     (e.g. small synthetic test data or a small real tile) -- a k-NN query
     can't return more neighbors than there are other points to find.
     """
-    effective_k = min(k, adata.n_obs - 1)
-    sq.gr.spatial_neighbors_knn(adata, n_neighs=effective_k)
+    from nexus_agent.analysis.sections import ensure_categorical_section, section_key
+
+    # A sample holding several tissue sections gets one graph per section
+    # (analysis/sections.py): cells of different slices are never
+    # neighbours, however close their coordinates.
+    library_key = section_key(adata)
+    ensure_categorical_section(adata, library_key)
+    if library_key is not None:
+        smallest = int(adata.obs[library_key].value_counts().min())
+        effective_k = min(k, smallest - 1)
+    else:
+        effective_k = min(k, adata.n_obs - 1)
+    sq.gr.spatial_neighbors_knn(adata, n_neighs=effective_k, library_key=library_key)
     return adata
 
 

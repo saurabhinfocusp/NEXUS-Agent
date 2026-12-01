@@ -143,6 +143,39 @@ def _last_vision_message(state: RunState) -> MessageEnvelope:
     raise LookupError("expected a Vision message in history but found none")
 
 
+def _annotate_expression_only(state: RunState, adata, expression_uri: str):
+    """Expression-only cell typing from canonical markers
+    (`analysis/annotation.py::annotate_cells`). Single-modality, so every
+    claim is provisional (Art. V §1). A cell whose cluster could not be
+    named keeps `cell_type=None` at the unassessed confidence. Returns
+    `(claims, confidence, reasoning, annotation payload)`."""
+    from nexus_agent.analysis.annotation import annotate_cells
+    from nexus_agent.analysis.species import resolve_species
+    from nexus_agent.shared.schemas import goal_context
+
+    tissue, species_override = goal_context(state)
+    reasoning = [f"ingested expression-only data ({expression_uri}); no Vision evidence -> provisional (Art. V §1)"]
+    try:
+        cell_types, confidences, clusters, annotation_reasoning = annotate_cells(adata, tissue)
+        reasoning.extend(annotation_reasoning)
+    except Exception as exc:  # noqa: BLE001 -- annotation is an addition; its failure leaves the old placeholder
+        logger.warning("expression-only annotation failed", exc_info=True)
+        reasoning.append(f"marker-based annotation failed ({exc}); cells left untyped")
+        cell_types, confidences, clusters = [None] * adata.n_obs, np.full(adata.n_obs, 0.5), []
+
+    claims = [
+        AnalystClaim(cell_id=str(name), cell_type=cell_type, confidence=float(conf), provisional=True)
+        for name, cell_type, conf in zip(adata.obs_names, cell_types, confidences)
+    ]
+    annotation = {
+        "method": "marker over-representation on expression clusters",
+        "tissue": tissue,
+        "species": resolve_species(adata.var_names, species_override),
+        "clusters": clusters,
+    }
+    return claims, float(np.mean(confidences)), reasoning, annotation
+
+
 def _ingest_and_fuse(state: RunState, expression_uri: str, vision_ran: bool):
     from nexus_agent.analyst.ingestion import normalize, spatial_knn_graph
     from nexus_agent.data.object_store import get_anndata
@@ -151,11 +184,8 @@ def _ingest_and_fuse(state: RunState, expression_uri: str, vision_ran: bool):
     normalize(adata)
 
     if not vision_ran:
-        claims = [
-            AnalystClaim(cell_id=str(name), confidence=0.5, provisional=True) for name in adata.obs_names
-        ]
-        reasoning = [f"ingested expression-only data ({expression_uri}); no Vision evidence -> provisional (Art. V §1)"]
-        return claims, 0.5, reasoning, []
+        claims, confidence, reasoning, _annotation = _annotate_expression_only(state, adata, expression_uri)
+        return claims, confidence, reasoning, []
 
     vision_cells = _last_vision_message(state).payload["cells"]  # list[dict], VisionCellRecord.model_dump()
 
@@ -335,7 +365,16 @@ def analyst_node(state: RunState) -> dict:
     vision_ran = AgentName.VISION in state["subtask_plan"]
     expression_uri = state.get("expression_uri")
 
-    if expression_uri:
+    annotation = None
+    if expression_uri and not vision_ran:
+        from nexus_agent.analyst.ingestion import normalize
+        from nexus_agent.data.object_store import get_anndata
+
+        adata = get_anndata(expression_uri)
+        normalize(adata)
+        claims, confidence, reasoning, annotation = _annotate_expression_only(state, adata, expression_uri)
+        provenance_records = []
+    elif expression_uri:
         claims, confidence, reasoning, provenance_records = _ingest_and_fuse(state, expression_uri, vision_ran)
     else:
         claims = [_stub_claim(provisional=not vision_ran)]
@@ -345,15 +384,19 @@ def analyst_node(state: RunState) -> dict:
     if provenance_records:
         _record_provenance(state, provenance_records)
 
+    payload = {
+        "component_version": stamp(AgentName.ANALYST).model_dump(mode="json"),
+        "claims": [claim.model_dump(mode="json") for claim in claims],
+        "reasoning": reasoning,
+    }
+    if annotation is not None:
+        payload["annotation"] = annotation
+
     envelope = build_envelope(
         state,
         from_agent=AgentName.ANALYST,
         to_agent=AgentName.CRITIC,
-        payload={
-            "component_version": stamp(AgentName.ANALYST).model_dump(mode="json"),
-            "claims": [claim.model_dump(mode="json") for claim in claims],
-            "reasoning": reasoning,
-        },
+        payload=payload,
         confidence=confidence,
     )
     return {"history": [envelope]}

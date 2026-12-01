@@ -608,6 +608,56 @@ live API.**
       `run_enrichment_analysis` and `question`. The frontend form has no
       controls for them yet.
 
+### Expression-side analysis quality (2026-11-27)
+
+Shared statistics in `src/nexus_agent/analysis/`, used by the agents and by
+the benchmark alike. Constitution v1.4 records the changes to agent
+behaviour.
+
+- [x] **Enrichment statistics** (`analysis/enrichment.py`, Biology): input
+      is each niche's (or expression cluster's) stable markers, not the
+      whole sample's variable genes; background is the measured genes, so
+      a targeted panel's design no longer reads as biology; libraries are
+      species-aware (mouse KEGG; Reactome/Hallmark matched by symbol and
+      disclosed); only FDR < 0.05 is reported; confidence is the bootstrap
+      stability of the term's genes, not `1 - p`. A clean negative result
+      is no longer escalated as a failure. Measured on Squidpy MERFISH: 411
+      terms (incl. "Cocaine addiction" at 88%) became 0 significant terms.
+- [x] **Spatial domains** (`analysis/spatial_domains.py`, Spatial):
+      neighbourhood-augmented features, count by silhouette, per-niche
+      bootstrap stability, shuffled-coordinate control; plus niche markers,
+      identity, composition, neighbours and a map.
+- [x] **Multi-section samples** (`analysis/sections.py`): the spatial graph
+      is built per section. Squidpy's MERFISH is 12 slices in one [0, 1]
+      frame; before this, cells of different slices were neighbours.
+- [x] **Expression-only cell typing** (`analysis/annotation.py`, Analyst):
+      canonical-marker scores per cluster, with bootstrap confidence;
+      claims stay provisional (Art. V §1).
+- [x] **Ligand-receptor between adjacent niches**
+      (`analysis/communication.py`): CellPhoneDB pairs via OmniPath,
+      Squidpy `ligrec`, kept only for niche pairs that touch.
+- [x] **Critic plausibility review** (`analysis/plausibility.py`):
+      advisory flags and limitations recorded on Critic's message.
+- [x] **Finding-based report** (`report/findings.py`): summary, flags,
+      map, niche cards, cell types, Moran's I, CSV downloads; per-claim
+      evidence collapsed by claim type below.
+- [x] **Benchmark** (`benchmark/spatial_benchmark.py`,
+      `scripts/run_benchmark.py`) on the five Squidpy datasets against
+      their published labels, with the previous method alongside.
+
+Still open from this work:
+
+- [ ] Domain-count selection by silhouette favours few niches (MERFISH: 2);
+      niche ARI against published Visium regions is 0.20-0.30. A
+      graph-based clusterer (Leiden needs `leidenalg`, not installed) or a
+      resolution sweep scored by stability is the next step.
+- [ ] Annotation coverage is low on Slide-seqV2 (18%) and on tissues the
+      marker list lacks (seqFISH embryo). Reference-based label transfer is
+      the real fix; the marker list is a starting point.
+- [ ] Cross-species matching is by symbol case, not an ortholog table.
+- [ ] Critic's plausibility review is advisory; nothing here is calibrated
+      against expert judgement yet.
+
 ### CI
 
 - [x] `.github/workflows/tests.yml` runs the fast suite on pushes to `main`
@@ -635,11 +685,12 @@ refiner-not-LoRA fine-tune path) and the Art. VIII checklist below:
 - [ ] Spot-level Vision for Visium-style data (embed the image patch at
       each spot instead of segmenting cells) -- the practical route past
       the registration blocker above, and what pretraining on HEST needs.
-- [ ] No cell typing until a reviewer correction has been fine-tuned and
-      promoted.
+- [ ] No cell typing on the fused (image + expression) path until a
+      reviewer correction has been fine-tuned and promoted; expression-only
+      runs now get marker-based, provisional types.
 - [ ] Run the governance benchmark on a labelled dataset and calibrate the
-      confidences against it. Critic still only thresholds confidence; it
-      has no cross-claim consistency checks.
+      confidences against it. Critic's cross-claim checks
+      (`analysis/plausibility.py`) are advisory and rule-based.
 - [ ] Nothing triggers the fine-tune loop: `should_trigger_finetune` and
       `run_finetune_cycle` have no scheduler or endpoint calling them.
 

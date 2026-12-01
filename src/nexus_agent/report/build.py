@@ -204,7 +204,29 @@ def _render_entry(entry: ClaimReportEntry) -> str:
 </div>"""
 
 
-def render_report_html(report: Report, *, narrative_html: str = "") -> str:
+def _render_entries(entries: list[ClaimReportEntry], *, collapse: bool) -> str:
+    """Per-claim entries, each with its tier style. With `collapse`, grouped
+    by claim type into closed `<details>` blocks with a tier count -- the
+    findings above them are what a reader starts from; these are the
+    evidence behind them."""
+    if not collapse:
+        return "\n".join(_render_entry(entry) for entry in entries)
+    groups: dict[str, list[ClaimReportEntry]] = {}
+    for entry in entries:
+        groups.setdefault(entry.claim_type, []).append(entry)
+    blocks = []
+    for claim_type, group in groups.items():
+        tiers = {t: sum(e.weight_tier == t for e in group) for t in ("high", "medium", "low")}
+        summary = (
+            f"{html.escape(claim_type)}: {len(group)} claim(s) -- {tiers['high']} high, "
+            f"{tiers['medium']} medium, {tiers['low']} low confidence"
+        )
+        body = "\n".join(_render_entry(entry) for entry in group)
+        blocks.append(f"<details><summary>{summary}</summary>\n{body}\n</details>")
+    return "<section><h2>Per-claim evidence</h2>\n" + "\n".join(blocks) + "\n</section>"
+
+
+def render_report_html(report: Report, *, narrative_html: str = "", findings_html: str = "") -> str:
     """Render a `Report` to a minimal, self-contained HTML document.
 
     Art. VI §2 enforcement: the tier -> style mapping (`_TIER_STYLES`) is
@@ -216,9 +238,11 @@ def render_report_html(report: Report, *, narrative_html: str = "") -> str:
     `narrative_html` is an optional pre-rendered summary section
     (`llm/narrative.py::render_narrative_html`, which applies the same tier
     styles to its own sentences), placed above the per-claim entries.
+    `findings_html` (`report/findings.py`) is the finding-based body; when
+    present, the per-claim entries are collapsed below it by claim type.
     """
 
-    entries_html = "\n".join(_render_entry(entry) for entry in report.entries)
+    entries_html = _render_entries(report.entries, collapse=bool(findings_html))
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -229,6 +253,7 @@ def render_report_html(report: Report, *, narrative_html: str = "") -> str:
 <h1>NEXUS-Agent Report</h1>
 <p>Run: {report.run_id} / Task: {report.task_id}</p>
 {narrative_html}
+{findings_html}
 {entries_html}
 </body>
 </html>

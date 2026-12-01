@@ -103,6 +103,104 @@ that write learning-loop rows delete them afterwards
 (`tests/_learning_db.py`). New integration tests should do the same rather
 than empty a shared table.
 
+## Example datasets
+
+`scripts/run_example.py` runs the real pipeline on an example dataset,
+prints each agent's step and the verdict, and writes the HTML report to
+`examples_out/`. Infra must be up (`docker compose up -d`); the first run
+also loads OmiCLIP (see Quickstart).
+
+```bash
+conda activate nexus-agent
+
+# Synthetic image (4 nuclei) + matching 4-cell expression: the full fused
+# path, Vision -> Analyst -> Critic. No download. ~3 min on CPU.
+python scripts/run_example.py synthetic
+
+# A real fluorescence-nuclei image from the bundled DSB2018 set (image only:
+# CellPose segmentation + OmiCLIP embedding, no claims so no report). ~1.5 min.
+python scripts/run_example.py dsb2018 --image-index 0
+
+# A real public spatial dataset, downloaded by Squidpy on first use into
+# data/anndata/ (expression only). seqfish is 32 MB; also merfish,
+# slideseqv2, visium_hne_adata, visium_fluo_adata.
+# --spatial adds niches (spatial domains), their markers, stability,
+# neighbours, ligand-receptor signalling, Moran's I and a map;
+# --enrichment adds per-niche pathway enrichment (Enrichr libraries,
+# g:Profiler, STRING: needs network). ~3-4 min.
+python scripts/run_example.py squidpy merfish --spatial --enrichment
+
+# --tissue picks the candidate cell types for annotation and turns on the
+# cell-type plausibility check (the bundled brain datasets set it
+# themselves); --species overrides detection from gene-symbol case.
+python scripts/run_example.py squidpy seqfish --spatial --enrichment --tissue intestine
+
+# Any local .h5ad with obsm["spatial"], e.g. a HEST-1k sample's
+# expression. HEST is gated: accept its terms on Hugging Face and export
+# HUGGING_FACE_HUB_TOKEN first (see the download script's docstring).
+python scripts/download_hest_sample.py TENX95
+python scripts/run_example.py h5ad hest_data/st/TENX95.h5ad --spatial
+```
+
+Expression data is randomly subsampled to `--max-cells` (default 2000;
+`0` keeps everything) to keep CPU run time to minutes.
+
+**Why real datasets run expression-only.** Analyst fuses an image with
+expression only when Vision's segmented cells *are* the expression rows,
+1:1. A public dataset's histology image and its spots never are: a Visium
+slide has thousands of nuclei against a few thousand 55 µm spots, and this
+pipeline does not register the two (Art. XII §1). So real image+expression
+pairs, the webapp included, stop with a cell-count/alignment error. Image-only runs
+(DSB2018) and expression-only runs (Squidpy, HEST `.h5ad`) both work.
+
+**What an expression-only report contains.** Expression-only runs no
+longer stop at per-cell placeholders:
+
+- *Cell types* (Analyst): expression clusters named from canonical marker
+  scores (`analysis/annotation.py`, marker list in
+  `analysis/cell_markers.json`), provisional because single-modality.
+- *Niches* (Spatial): spatial domains from expression plus neighbourhood
+  expression, the count chosen from the data, each with markers, bootstrap
+  stability, neighbouring niches, composition and signalling, checked
+  against a shuffled-coordinate control. Multi-section samples (MERFISH's
+  12 slices) get one spatial graph per section.
+- *Pathways* (Biology): per niche, from the niche's stable markers, against
+  the genes the sample measured (not the whole genome), species-aware, FDR
+  < 0.05 only. Confidence is how reliably the evidence genes reproduce, not
+  `1 - p`. A targeted panel often has no significant pathway; the report
+  says so instead of listing panel-design artefacts.
+- *Critic's plausibility flags* (disease/drug-named pathways, cell types
+  the tissue can't contain, small or unstable niches, niches no more
+  coherent than shuffled ones) and the run's *limitations*.
+
+The report leads with a summary, flags, the map and one card per niche,
+with downloadable CSVs; the per-claim evidence is collapsed below.
+
+**Benchmarks.** `scripts/run_benchmark.py` scores the niche and cell-type
+analysis on the five Squidpy datasets against their published labels,
+beside the previous method (no network or infra needed, ~2 min):
+
+```bash
+python scripts/run_benchmark.py --output examples_out/benchmark.json
+```
+
+At 2,000 cells per dataset (seed 0): marker annotation names 71% of
+MERFISH cells, 87% of them matching Moffitt et al.'s published classes;
+niches are stable under resampling (bootstrap ARI 0.81-0.99) and clearly
+more coherent than on shuffled coordinates on every dataset (e.g. Visium
+H&E 0.85 vs 0.28). Agreement of niches with published region labels stays
+modest (ARI 0.20-0.30 on Visium), and annotation coverage is low on
+Slide-seqV2 (18%) and seqFISH's embryo (31%, whose cell types the marker
+list mostly lacks) -- see ROADMAP.md's known open work.
+
+The segmentation benchmark scores CellPose against
+DSB2018's ground-truth masks (aggregated Jaccard index; ~15-20 min on CPU
+for 3 images):
+
+```bash
+python -c "from nexus_agent.benchmark.aji import run_aji_benchmark; print(run_aji_benchmark('data/benchmark', n_images=3)['mean_aji'])"
+```
+
 ## Upload-and-view webapp
 
 A small FastAPI + vanilla-JS frontend (`src/nexus_agent/webapp/`) lets you
@@ -139,13 +237,10 @@ progress, don't edit `.py` files under `--reload`: the reloader waits for
 the run to finish before restarting, and the server answers nothing
 (including that run's own status polling) until it does.
 
-To try a real sample instead of synthetic data, fetch one HEST-1k sample
-(image + `.h5ad`) and upload it:
-
-```bash
-python scripts/download_hest_sample.py TENX95   # needs a Hugging Face token;
-                                                 # see the script's docstring
-```
+The webapp needs an image *and* an expression file whose cells match 1:1
+(see [Example datasets](#example-datasets) for why). Public paired data
+such as a HEST-1k sample doesn't, so run real datasets with
+`scripts/run_example.py` instead.
 
 The expression file isn't limited to `.h5ad`: `.loom`, a 10x Genomics
 `.h5` feature-barcode matrix, a zipped/tarred 10x mtx bundle, or
