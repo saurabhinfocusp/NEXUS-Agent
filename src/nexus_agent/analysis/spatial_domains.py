@@ -10,8 +10,20 @@ count was fixed whatever the tissue. Here:
    the mean PCs of its spatial neighbours, weighted `sqrt(1-l)` and
    `sqrt(l)` with `l = SPATIAL_WEIGHT`. A high weight groups cells by the
    neighbourhood they sit in, which is what a domain is.
-2. **Number of domains chosen by silhouette** over
-   `MIN_DOMAINS..MAX_DOMAINS`, not fixed.
+2. **Louvain community detection** on a kNN graph of those features
+   (`N_NEIGHBORS`, resolution `DOMAIN_RESOLUTION`), as BANKSY itself
+   clusters them (Leiden there; networkx's Louvain here, since leidenalg
+   isn't a dependency). The number of domains follows from the graph, not
+   from a fixed or silhouette-chosen k. Communities smaller than
+   `MIN_CELLS_PER_DOMAIN` are folded into the nearest domain.
+
+   Previously KMeans with k chosen by silhouette over 2..12. Silhouette
+   favours the coarsest split, so it picked 2 domains on both MERFISH
+   brain sets. Against published labels (`benchmark/comparison.py`, 2,000
+   cells, same features) the switch moved ARI from 0.20 to 0.68 on Allen
+   MERFISH, 0.12 to 0.37 on Moffitt MERFISH and 0.27 to 0.56 on the
+   Visium H&E brain regions, with spatial coherence still well above the
+   shuffled control.
 3. **Stability**: re-cluster bootstrap resamples of the cells. Reported per
    run (mean adjusted Rand index against the full-data labels) and per
    domain (mean best-match Jaccard, Hennig's clusterwise stability). A
@@ -34,12 +46,13 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+# BANKSY's recommended weight for domain finding (0.2 is its cell-typing
+# setting).
 SPATIAL_WEIGHT = 0.8
-MIN_DOMAINS = 2
-MAX_DOMAINS = 12
+DOMAIN_RESOLUTION = 0.5
+N_NEIGHBORS = 15
 MIN_CELLS_FOR_DOMAINS = 6
-# Each candidate domain count must leave at least this many cells per
-# domain on average.
+# Smaller communities are merged into the nearest domain.
 MIN_CELLS_PER_DOMAIN = 3
 SILHOUETTE_SAMPLE = 3000
 N_BOOTSTRAP = 5
@@ -106,14 +119,16 @@ def _kmeans(features: np.ndarray, k: int, seed: int = 0) -> np.ndarray:
     return KMeans(n_clusters=k, n_init=n_init, random_state=seed).fit_predict(features)
 
 
-def _choose_k(features: np.ndarray) -> tuple[int, dict[int, float], np.ndarray]:
+def _choose_k(features: np.ndarray, k_max: int = 12) -> tuple[int, dict[int, float], np.ndarray]:
+    """KMeans with k chosen by silhouette over 2..k_max: the previous domain
+    method, kept as a baseline for `benchmark/comparison.py`."""
     from sklearn.metrics import silhouette_score
 
     n = features.shape[0]
-    k_max = min(MAX_DOMAINS, n // MIN_CELLS_PER_DOMAIN)
+    k_max = min(k_max, n // MIN_CELLS_PER_DOMAIN)
     scores: dict[int, float] = {}
     best: tuple[float, int, np.ndarray] | None = None
-    for k in range(MIN_DOMAINS, max(MIN_DOMAINS, k_max) + 1):
+    for k in range(2, max(2, k_max) + 1):
         labels = _kmeans(features, k)
         if len(np.unique(labels)) < 2:
             continue
@@ -128,6 +143,48 @@ def _choose_k(features: np.ndarray) -> tuple[int, dict[int, float], np.ndarray]:
     return best[1], scores, best[2]
 
 
+def louvain(
+    features: np.ndarray, *, resolution: float = DOMAIN_RESOLUTION, n_neighbors: int = N_NEIGHBORS, seed: int = 0
+) -> np.ndarray:
+    """Louvain communities of the symmetrized kNN graph of `features`,
+    labelled 0..k-1 by decreasing size."""
+    import networkx as nx
+    from sklearn.neighbors import kneighbors_graph
+
+    n = features.shape[0]
+    if n < 3:
+        return np.zeros(n, dtype=int)
+    graph = kneighbors_graph(features, n_neighbors=min(n_neighbors, n - 1), include_self=False)
+    graph = graph.maximum(graph.T)
+    communities = nx.community.louvain_communities(nx.from_scipy_sparse_array(graph), resolution=resolution, seed=seed)
+    labels = np.empty(n, dtype=int)
+    for i, members in enumerate(sorted(communities, key=len, reverse=True)):
+        labels[list(members)] = i
+    return labels
+
+
+def _fold_small(features: np.ndarray, labels: np.ndarray, min_size: int = MIN_CELLS_PER_DOMAIN) -> np.ndarray:
+    """Merge communities under `min_size` cells into the domain with the
+    nearest centroid, then relabel 0..k-1 by decreasing size."""
+    labels = labels.copy()
+    sizes = {c: int((labels == c).sum()) for c in np.unique(labels)}
+    keep = [c for c, s in sizes.items() if s >= min_size]
+    if keep and len(keep) < len(sizes):
+        centroids = np.vstack([features[labels == c].mean(axis=0) for c in keep])
+        for c, s in sizes.items():
+            if s < min_size:
+                idx = np.flatnonzero(labels == c)
+                dist = ((features[idx, None, :] - centroids[None, :, :]) ** 2).sum(axis=2)
+                labels[idx] = np.asarray(keep)[dist.argmin(axis=1)]
+    order = sorted(np.unique(labels), key=lambda c: -(labels == c).sum())
+    remap = {c: i for i, c in enumerate(order)}
+    return np.array([remap[c] for c in labels], dtype=int)
+
+
+def cluster_domains(features: np.ndarray, seed: int = 0) -> np.ndarray:
+    return _fold_small(features, louvain(features, seed=seed))
+
+
 def _bootstrap_stability(features: np.ndarray, labels: np.ndarray, k: int, seed: int = 0):
     from sklearn.metrics import adjusted_rand_score
 
@@ -138,7 +195,7 @@ def _bootstrap_stability(features: np.ndarray, labels: np.ndarray, k: int, seed:
     jaccard: dict[int, list[float]] = {int(c): [] for c in np.unique(labels)}
     for b in range(N_BOOTSTRAP):
         keep = np.sort(rng.choice(n, size=size, replace=False))
-        relabel = _kmeans(features[keep], k, seed=b + 1)
+        relabel = cluster_domains(features[keep], seed=b + 1)
         original = labels[keep]
         aris.append(float(adjusted_rand_score(original, relabel)))
         for c in jaccard:
@@ -152,7 +209,7 @@ def _bootstrap_stability(features: np.ndarray, labels: np.ndarray, k: int, seed:
     return float(np.mean(aris)), {c: float(np.mean(v)) if v else 0.0 for c, v in jaccard.items()}
 
 
-def _shuffled_coherence(adata, pcs: np.ndarray, k: int, seed: int = 0) -> float:
+def _shuffled_coherence(adata, pcs: np.ndarray, seed: int = 0) -> float:
     """Re-run feature building + clustering with coordinates permuted
     (within each section), and measure the resulting coherence on the
     shuffled graph."""
@@ -175,7 +232,7 @@ def _shuffled_coherence(adata, pcs: np.ndarray, k: int, seed: int = 0) -> float:
     shuffled.obsm["spatial"] = coords
     spatial_knn_graph(shuffled)
     adjacency = shuffled.obsp["spatial_connectivities"]
-    labels = _kmeans(augmented_features(pcs, adjacency), k)
+    labels = cluster_domains(augmented_features(pcs, adjacency))
     return coherence(labels, adjacency)
 
 
@@ -192,16 +249,22 @@ def detect_domains(adata, *, with_controls: bool = True) -> DomainResult:
     adjacency = adata.obsp["spatial_connectivities"]
     pcs = _pcs(adata)
     features = augmented_features(pcs, adjacency)
-    k, scores, labels = _choose_k(features)
-    result = DomainResult(labels=labels, n_domains=k, silhouette_by_k=scores)
+    labels = cluster_domains(features)
+    k = int(len(np.unique(labels)))
+    result = DomainResult(labels=labels, n_domains=k)
     if k == 1:
-        result.reasoning.append("no domain count from 2 upward separated the cells; one domain")
+        result.reasoning.append("Louvain found a single community; one domain")
         return result
 
+    from sklearn.metrics import silhouette_score
+
+    result.silhouette_by_k = {
+        k: float(silhouette_score(features, labels, sample_size=min(n, SILHOUETTE_SAMPLE), random_state=0))
+    }
     result.reasoning.append(
-        f"{k} spatial domain(s) from KMeans on expression PCs + neighbourhood-mean PCs "
-        f"(spatial weight {SPATIAL_WEIGHT}); k chosen by silhouette "
-        f"({', '.join(f'k={kk}: {s:.2f}' for kk, s in sorted(scores.items()))})"
+        f"{k} spatial domain(s) from Louvain (resolution {DOMAIN_RESOLUTION}) on a {N_NEIGHBORS}-NN graph of "
+        f"expression PCs + neighbourhood-mean PCs (spatial weight {SPATIAL_WEIGHT}, as in BANKSY); communities "
+        f"under {MIN_CELLS_PER_DOMAIN} cells folded into the nearest domain; silhouette {result.silhouette_by_k[k]:.2f}"
     )
     result.coherence = coherence(labels, adjacency)
     if not with_controls:
@@ -214,7 +277,7 @@ def detect_domains(adata, *, with_controls: bool = True) -> DomainResult:
         + ", ".join(f"{c}: {s:.2f}" for c, s in sorted(result.domain_stability.items()))
     )
     try:
-        result.shuffled_coherence = _shuffled_coherence(adata, pcs, k)
+        result.shuffled_coherence = _shuffled_coherence(adata, pcs)
         verdict = "spatially structured" if result.spatially_structured else "NOT clearly spatially structured"
         result.reasoning.append(
             f"neighbour coherence {result.coherence:.2f} vs {result.shuffled_coherence:.2f} with coordinates "

@@ -27,7 +27,16 @@ clear the score thresholds. It measures how robust the call is, and is not
 derived from the p-value.
 
 Mouse samples match the human-style marker symbols by case
-(`analysis/species.py`). Thresholds are new engineering values.
+(`analysis/species.py`). Thresholds are new engineering values, set on the
+labelled benchmark sets (`benchmark/comparison.py`, experiment B): the
+original 0.5 SD score floor rejected most correct calls on sparse data
+(Slide-seqV2 beads, ~50 counts) where the right type scores 0.2-0.45 and
+still wins clearly.
+
+A type can have subprograms (`"Excitatory neuron|cerebellar granule"` in
+`cell_markers.json`): scored on their own markers so a heterogeneous type
+isn't averaged into a weak score, reported under the parent's name, and
+never counted as the parent's runner-up.
 """
 
 from __future__ import annotations
@@ -44,8 +53,9 @@ from nexus_agent.analysis.species import symbol_key
 _MARKERS_PATH = Path(__file__).parent / "cell_markers.json"
 ANNOTATION_MAX_FDR = 0.05
 MIN_MEASURED_MARKERS = 2
-MIN_GROUP_SCORE = 0.5
-MIN_MARGIN = 0.2
+MIN_GROUP_SCORE = 0.2
+MIN_MARGIN = 0.1
+MIN_EVIDENCE_GENES = 1
 N_BOOTSTRAP = 50
 UNASSIGNED = "Unassigned"
 
@@ -63,12 +73,18 @@ def normalize_tissue(tissue: str | None) -> str | None:
     return aliases.get(key, key)
 
 
+def parent_type(entry: str) -> str:
+    """`"Excitatory neuron|cerebellar granule"` -> `"Excitatory neuron"`."""
+    return entry.split("|", 1)[0]
+
+
 def known_tissues() -> list[str]:
     return sorted(_database()["tissues"])
 
 
 def candidate_types(tissue: str | None) -> dict[str, list[str]]:
-    """`{cell_type: markers}` for the tissue (every type when unknown)."""
+    """`{cell_type or "type|subprogram": markers}` for the tissue (every type
+    when unknown). Use `parent_type` for the reported name."""
     db = _database()
     compartments = db["tissues"].get(normalize_tissue(tissue) or "", list(db["compartments"]))
     out: dict[str, list[str]] = {}
@@ -82,7 +98,7 @@ def expected_types(tissue: str | None) -> set[str] | None:
     (nothing can be ruled out)."""
     if normalize_tissue(tissue) not in _database()["tissues"]:
         return None
-    return set(candidate_types(tissue))
+    return {parent_type(t) for t in candidate_types(tissue)}
 
 
 def _dense(x) -> np.ndarray:
@@ -111,12 +127,14 @@ def type_scores(adata, tissue: str | None) -> tuple[dict[str, np.ndarray], dict[
 
 
 def _call(means: dict[str, float]) -> tuple[str | None, str | None]:
-    """Best and runner-up type if the best clears the score thresholds."""
+    """Best entry and the runner-up of another type, if the best clears the
+    score thresholds. Entries are types or `type|subprogram`s."""
     ranked = sorted(means.items(), key=lambda kv: -kv[1])
     if not ranked:
         return None, None
     best, best_score = ranked[0]
-    runner = ranked[1] if len(ranked) > 1 else (None, -np.inf)
+    others = [kv for kv in ranked[1:] if parent_type(kv[0]) != parent_type(best)]
+    runner = others[0] if others else (None, -np.inf)
     if best_score < MIN_GROUP_SCORE or best_score - runner[1] < MIN_MARGIN:
         return None, runner[0]
     return best, runner[0]
@@ -160,12 +178,12 @@ def annotate_groups(
         means = {t: float(s[in_group].mean()) for t, s in scores.items()}
         best, runner = _call(means)
         if best is None:
-            calls[group] = unassigned(runner_up=runner)
+            calls[group] = unassigned(runner_up=runner and parent_type(runner))
             continue
         group_markers = {symbol_key(m["gene"]) for m in markers.get(group, [])}
         evidence = sorted(g for g in measured[best] if symbol_key(g) in group_markers)
-        if not evidence:
-            calls[group] = unassigned(runner_up=best)
+        if len(evidence) < min(MIN_EVIDENCE_GENES, len(measured[best])):
+            calls[group] = unassigned(runner_up=parent_type(best))
             continue
         p = float(mannwhitneyu(scores[best][in_group], scores[best][~in_group], alternative="greater").pvalue)
 
@@ -174,14 +192,15 @@ def annotate_groups(
         for _ in range(N_BOOTSTRAP):
             sample = rng.choice(idx, size=idx.size, replace=True)
             again, _r = _call({t: float(s[sample].mean()) for t, s in scores.items()})
-            agree += again == best
+            agree += again is not None and parent_type(again) == parent_type(best)
         calls[group] = {
-            "cell_type": best,
+            "cell_type": parent_type(best),
+            "program": best,
             "fdr": None,
             "score": means[best],
             "evidence_genes": evidence,
             "confidence": agree / N_BOOTSTRAP,
-            "runner_up": runner,
+            "runner_up": runner and parent_type(runner),
             "measured_markers": measured,
         }
         pending.append((group, best, p))
@@ -203,9 +222,12 @@ MIN_ANNOTATION_CLUSTERS = 2
 MAX_ANNOTATION_CLUSTERS = 20
 CELLS_PER_CLUSTER_SCALE = 5
 MIN_CELLS_FOR_ANNOTATION = 6
+MIN_CELLS_PER_CLUSTER = 5
 STABLE_MARKER_FRACTION = 0.6
 # A cell whose cluster could not be named: "unknown", not "confident".
 UNASSESSED_CONFIDENCE = 0.5
+ANNOTATION_CLUSTERING = "kmeans"
+ANNOTATION_RESOLUTION = 1.0
 
 
 def annotation_cluster_count(n_cells: int) -> int:
@@ -231,8 +253,15 @@ def annotate_cells(adata, tissue: str | None) -> tuple[list[str | None], np.ndar
             f"only {n} cell(s); too few to cluster and annotate"
         ]
 
-    k = annotation_cluster_count(n)
-    labels = _kmeans(_pcs(adata), k)
+    if ANNOTATION_CLUSTERING == "louvain":
+        from nexus_agent.analysis.spatial_domains import _fold_small, louvain
+
+        pcs = _pcs(adata)
+        labels = _fold_small(pcs, louvain(pcs, resolution=ANNOTATION_RESOLUTION), min_size=MIN_CELLS_PER_CLUSTER)
+        k = int(len(set(labels.tolist())))
+    else:
+        k = annotation_cluster_count(n)
+        labels = _kmeans(_pcs(adata), k)
     work = adata.copy()
     work.obs["_cluster"] = [f"cluster_{c}" for c in labels]
     raw = rank_markers(work, "_cluster")

@@ -47,6 +47,13 @@ uvicorn nexus_agent.review.api:app --reload
 # labels, beside the previous method (no infra or network needed)
 python scripts/run_benchmark.py --output examples_out/benchmark.json
 
+# Download 8 more public datasets (Allen MERFISH, Xenium, Visium, Targeted
+# Visium; no account needed) into data/anndata/, then compare the system
+# against baselines on all of them (A-C need no infra; --end-to-end needs
+# docker compose and takes ~5 min per dataset)
+python scripts/fetch_platform_datasets.py
+python scripts/run_comparison.py --platforms --end-to-end --output examples_out/comparison.json
+
 # Fetch one real HEST-1k sample (image + .h5ad) to exercise the real
 # pipeline path instead of the synthetic stub (needs a HF token, see the
 # script's docstring)
@@ -190,9 +197,13 @@ special-casing an agent, or the benchmark stops measuring what runs.
   (`analysis/sections.py::SECTION_KEY_CANDIDATES`), never from cluster
   labels; `spatial_knn_graph` builds one graph per section.
 - Enrichment confidence is bootstrap stability of the term's genes and the
-  background is the measured genes. Don't reintroduce `1 - p` confidence or
-  whole-genome backgrounds: on a targeted panel they report the panel's
-  design as biology.
+  background is the measured genes the library annotates. Don't
+  reintroduce `1 - p` confidence, whole-genome backgrounds or an
+  all-measured-genes background: `benchmark/comparison.py`'s random-list
+  experiment shows each of them reporting enrichment on noise.
+- Spatial domains are Louvain communities of BANKSY-style features, not a
+  chosen-k KMeans (silhouette picked 2 domains on MERFISH); `_choose_k`
+  survives only as a benchmark baseline.
 - `tests/conftest.py` makes OmniPath (ligand-receptor pairs) fail in every
   non-integration test; Enrichr libraries are mocked through
   `analysis.enrichment.fetch_library`, which is `lru_cache`d per process.

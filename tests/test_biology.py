@@ -99,7 +99,8 @@ def _patch_network_backends(
         def profile(self, **kwargs):
             if gprofiler_fail:
                 raise RuntimeError("simulated g:Profiler outage")
-            assert kwargs["domain_scope"] == "custom"  # measured genes as background
+            assert kwargs["domain_scope"] == "custom_annotated"  # measured, annotated genes as background
+            assert set(kwargs["sources"]) == {"GO:BP", "KEGG", "REAC", "WP"}  # no motifs/tissue atlases/GO:CC
             assert kwargs["background"]
             terms = gprofiler_terms or []
             return pd.DataFrame(

@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 from typing import Literal
 
+import numpy as np
 from pydantic import BaseModel
 
 from nexus_agent.agents.common import build_envelope, resolve_stub_confidence
@@ -38,7 +39,20 @@ logger = logging.getLogger(__name__)
 
 # New Phase-N engineering values (Article XII does not name QC thresholds),
 # same disclosure convention as agents/critic.py's VETO/ESCALATE thresholds.
-QC_MIN_TOTAL_COUNTS = 200.0
+# Expression QC scores the *share of cells that pass* per-cell filters, not
+# a sample mean: mean mitochondrial % ~16 is ordinary for brain Visium (the
+# old `1 - mean_mt/20` score rejected the 10x mouse-brain showcase), and a
+# fixed 200-count minimum rejects imaging panels and Slide-seq beads, whose
+# cells carry tens to hundreds of transcripts. A cell fails if its
+# mitochondrial share exceeds QC_MAX_MT_PCT, if it has fewer than
+# QC_MIN_COUNTS_PER_CELL counts (10x Xenium's own floor), or if its log
+# counts are more than QC_COUNT_MADS median absolute deviations below the
+# sample median (the sc-best-practices outlier rule) -- relative, so it
+# adapts to the platform. Measured on 12 public samples across MERFISH,
+# seqFISH, Slide-seqV2, Xenium, Visium and Targeted Visium: 84-100% of cells
+# pass; a copy of a Visium sample with counts divided by 300 passes 0.7%.
+QC_MIN_COUNTS_PER_CELL = 10.0
+QC_COUNT_MADS = 5.0
 QC_MAX_MT_PCT = 20.0
 QC_MIN_FOCUS_SCORE = 1e-3
 
@@ -54,6 +68,7 @@ class QCReport(BaseModel):
     total_counts_mean: float | None = None
     n_genes_by_counts_mean: float | None = None
     pct_counts_mt_mean: float | None = None
+    cells_passing_fraction: float | None = None
     image_focus_score: float | None = None
     image_tissue_coverage_fraction: float | None = None
     qc_plot_uri: str | None = None
@@ -96,29 +111,36 @@ def _expression_qc(expression_uri: str):
     """Real expression-side QC via Scanpy. Returns (metrics dict, quality
     score in [0, 1], the QC-annotated AnnData for plotting).
     """
-    import scanpy as sc
-
     from nexus_agent.data.object_store import get_anndata
 
     adata = get_anndata(expression_uri)
+    metrics, passing = expression_qc_metrics(adata)
+    return metrics, float(passing.mean()) if len(passing) else 0.0, adata
+
+
+def expression_qc_metrics(adata):
+    """Scanpy QC metrics on `adata` (in place) plus each cell's pass/fail
+    under the per-cell filters above. Returns (metrics dict, bool array)."""
+    import scanpy as sc
+
     adata.var["mt"] = adata.var_names.str.upper().str.startswith("MT-")
     sc.pp.calculate_qc_metrics(adata, qc_vars=["mt"], percent_top=None, log1p=False, inplace=True)
-
-    total_counts_mean = float(adata.obs["total_counts"].mean())
-    n_genes_mean = float(adata.obs["n_genes_by_counts"].mean())
-    pct_mt_mean = float(adata.obs["pct_counts_mt"].mean())
-
-    score = 1.0 - min(pct_mt_mean / QC_MAX_MT_PCT, 1.0)
-    if total_counts_mean < QC_MIN_TOTAL_COUNTS:
-        score *= 0.5
-    score = max(0.0, min(1.0, score))
-
+    counts = adata.obs["total_counts"].to_numpy(dtype=float)
+    log_counts = np.log1p(counts)
+    median = float(np.median(log_counts)) if len(counts) else 0.0
+    mad = float(np.median(np.abs(log_counts - median))) if len(counts) else 0.0
+    passing = (
+        (counts >= QC_MIN_COUNTS_PER_CELL)
+        & (log_counts >= median - QC_COUNT_MADS * mad)
+        & (adata.obs["pct_counts_mt"].to_numpy(dtype=float) <= QC_MAX_MT_PCT)
+    )
     metrics = {
-        "total_counts_mean": total_counts_mean,
-        "n_genes_by_counts_mean": n_genes_mean,
-        "pct_counts_mt_mean": pct_mt_mean,
+        "total_counts_mean": float(counts.mean()) if len(counts) else 0.0,
+        "n_genes_by_counts_mean": float(adata.obs["n_genes_by_counts"].mean()),
+        "pct_counts_mt_mean": float(adata.obs["pct_counts_mt"].mean()),
+        "cells_passing_fraction": float(passing.mean()) if len(passing) else 0.0,
     }
-    return metrics, score, adata
+    return metrics, passing
 
 
 def _image_qc(image_uri: str):
@@ -167,7 +189,9 @@ def qc_node(state: RunState) -> dict:
         report_kwargs.update(expr_metrics)
         scores.append(expr_score)
         reasoning.append(
-            f"expression QC via Scanpy calculate_qc_metrics on {expression_uri} -> score={expr_score:.2f}"
+            f"expression QC via Scanpy calculate_qc_metrics on {expression_uri}: {expr_score:.0%} of cells pass "
+            f"(>= {QC_MIN_COUNTS_PER_CELL:g} counts, log counts within {QC_COUNT_MADS:g} MADs below the median, "
+            f"<= {QC_MAX_MT_PCT:g}% mitochondrial) -> score={expr_score:.2f}"
         )
         try:
             from nexus_agent.data.object_store import put_bytes

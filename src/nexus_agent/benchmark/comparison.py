@@ -1,0 +1,532 @@
+"""Comparison suite: how good are the agentic system's results, against
+published labels and against simpler methods, and how stable are they.
+
+Four experiments, all on the five Squidpy datasets (`spatial_benchmark.py`
+holds the loaders and label maps):
+
+A. **Niches vs baselines, over several random subsamples.** Methods:
+   `expr_k4` (the old Spatial agent: KMeans k=4 on expression PCs),
+   `expr_auto` (expression only, k by silhouette), `nexus` (the current
+   Spatial agent), and both feature sets at the *oracle* k (the number of
+   published labels), which separates "better features" from "better k".
+   Scored by ARI/NMI against the published labels -- and, for the Visium
+   region labels, against coarse regions (Cortex_1..5 -> Cortex) -- and by
+   the spatial-coherence gain over the same method on shuffled coordinates.
+B. **Cell typing** where the published labels name cell types the marker
+   list knows (MERFISH, Slide-seqV2): the agent's cluster-level marker
+   annotation vs a naive per-cell baseline (each cell takes its highest
+   marker score). Coverage, accuracy of the names given, and the share of
+   all scorable cells named correctly; plus per-class recall.
+C. **Enrichment false positives.** Random gene lists drawn from the panel
+   carry no biology, so a sound test should find a significant pathway in
+   about 5% of them. Run against the measured genes (the agent's
+   background) and against a genome-wide background (what the agent used
+   to do, Enrichr's default).
+D. **End-to-end agent runs** (optional; needs Postgres + MinIO + network):
+   the full graph on each dataset, recording verdict, per-agent
+   confidence, niches, pathways, plausibility flags and wall time.
+"""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+import numpy as np
+
+from nexus_agent.benchmark.spatial_benchmark import DATASETS, MERFISH_LABEL_MAP, OLIGODENDROCYTE_LINEAGE, _load
+
+SLIDESEQ_LABEL_MAP: dict[str, set[str]] = {
+    "CA1_CA2_CA3_Subiculum": {"Excitatory neuron"},
+    "DentatePyramids": {"Excitatory neuron"},
+    "Subiculum_Entorhinal_cl2": {"Excitatory neuron"},
+    "Subiculum_Entorhinal_cl3": {"Excitatory neuron"},
+    "Interneurons": {"Inhibitory neuron"},
+    "Astrocytes": {"Astrocyte"},
+    "Oligodendrocytes": OLIGODENDROCYTE_LINEAGE,
+    "Polydendrocytes": OLIGODENDROCYTE_LINEAGE,
+    "Endothelial_Stalk": {"Endothelial"},
+    "Endothelial_Tip": {"Endothelial"},
+    "Microglia": {"Microglia"},
+    "Mural": {"Pericyte", "Smooth muscle"},
+    "Ependymal": {"Ependymal", "Choroid plexus"},
+}
+
+
+def _merfish_map() -> dict[str, set[str]]:
+    out = dict(MERFISH_LABEL_MAP)
+    for label in ("OD Mature 1", "OD Mature 2", "OD Mature 3", "OD Mature 4", "OD Immature 1", "OD Immature 2"):
+        out[label] = OLIGODENDROCYTE_LINEAGE
+    return out
+
+
+TYPE_LABEL_MAPS = {"merfish": _merfish_map(), "slideseqv2": SLIDESEQ_LABEL_MAP}
+
+# Datasets from other platforms (`scripts/fetch_platform_datasets.py`).
+# `label`: a published per-cell label to score against, if any.
+PLATFORM_DATASETS: dict[str, dict] = {
+    "allen_merfish_brain": {"platform": "MERFISH", "tissue": "brain", "label": "subclass"},
+    "xenium_mouse_brain": {"platform": "Xenium", "tissue": "brain", "label": None},
+    "xenium_human_breast": {"platform": "Xenium", "tissue": "breast", "label": None},
+    "xenium_human_lymph_node": {"platform": "Xenium", "tissue": "lymph node", "label": None},
+    "visium_human_lymph_node": {"platform": "Visium", "tissue": "lymph node", "label": None},
+    "visium_human_breast": {"platform": "Visium", "tissue": "breast", "label": None},
+    "targeted_visium_breast": {"platform": "Targeted Visium", "tissue": "breast", "label": None},
+    "parent_visium_breast": {"platform": "Visium", "tissue": "breast", "label": None},
+}
+SQUIDPY_PLATFORMS = {
+    "merfish": "MERFISH",
+    "seqfish": "seqFISH",
+    "slideseqv2": "Slide-seqV2",
+    "visium_hne_adata": "Visium",
+    "visium_fluo_adata": "Visium",
+}
+
+
+def spec_for(name: str) -> dict:
+    if name in DATASETS:
+        return {"platform": SQUIDPY_PLATFORMS[name], **DATASETS[name]}
+    return PLATFORM_DATASETS[name]
+
+
+def allen_types(subclass: str) -> set[str] | None:
+    """Allen Brain Cell Atlas subclass (e.g. "007 L2/3 IT CTX Glut",
+    "319 Astro-TE NN") -> the marker list's names; None if not scorable
+    (e.g. VLMC, whose stromal types the brain list doesn't carry, or
+    dopaminergic/serotonergic neurons)."""
+    s = subclass.lower()
+    rules = [
+        ("astro", {"Astrocyte"}),
+        ("ependymal", {"Ependymal"}),
+        ("tanycyte", {"Ependymal"}),
+        ("chor", {"Choroid plexus"}),
+        ("opc", OLIGODENDROCYTE_LINEAGE),
+        ("oligo", OLIGODENDROCYTE_LINEAGE),
+        ("endo", {"Endothelial"}),
+        ("peri", {"Pericyte"}),
+        ("smc", {"Smooth muscle", "Pericyte"}),
+        ("microglia", {"Microglia"}),
+        ("bam", {"Microglia", "Macrophage/monocyte"}),
+        ("glut", {"Excitatory neuron"}),
+        ("gaba", {"Inhibitory neuron"}),
+    ]
+    for key, types in rules:
+        if key in s:
+            return types
+    return None
+
+
+def coarse_label(label: str) -> str:
+    """Visium region labels without their numbered subdivisions."""
+    head = label.rsplit("_", 1)
+    return head[0] if len(head) == 2 and head[1].isdigit() else label
+
+
+# ---------------------------------------------------------------------------
+# A. niches
+# ---------------------------------------------------------------------------
+
+
+def _prepared(name: str, data_dir: Path, max_cells: int, seed: int):
+    from nexus_agent.analyst.ingestion import normalize, spatial_knn_graph
+
+    adata = _load(name, data_dir, max_cells, seed)
+    normalize(adata)
+    spatial_knn_graph(adata)
+    return adata
+
+
+def _shuffled_graph(adata, seed: int = 0):
+    from nexus_agent.analysis.sections import section_key
+    from nexus_agent.analyst.ingestion import spatial_knn_graph
+
+    rng = np.random.default_rng(seed)
+    shuffled = adata.copy()
+    coords = np.asarray(adata.obsm["spatial"]).copy()
+    key = section_key(adata)
+    groups = adata.obs[key].astype(str).to_numpy() if key else np.zeros(adata.n_obs, dtype=int).astype(str)
+    for g in np.unique(groups):
+        idx = np.flatnonzero(groups == g)
+        coords[idx] = coords[idx[rng.permutation(idx.size)]]
+    shuffled.obsm["spatial"] = coords
+    spatial_knn_graph(shuffled)
+    return shuffled.obsp["spatial_connectivities"]
+
+
+def louvain_labels(pcs: np.ndarray, *, n_neighbors: int = 15, resolution: float = 1.0, seed: int = 0) -> np.ndarray:
+    """The standard single-cell recipe a code-writing agent reaches for
+    (Scanpy tutorial: kNN graph on expression PCs, Louvain/Leiden at
+    resolution 1). networkx's Louvain, since leidenalg isn't a dependency."""
+    import networkx as nx
+    from sklearn.neighbors import kneighbors_graph
+
+    graph = kneighbors_graph(pcs, n_neighbors=min(n_neighbors, len(pcs) - 1), include_self=False)
+    graph = graph.maximum(graph.T)
+    communities = nx.community.louvain_communities(nx.from_scipy_sparse_array(graph), resolution=resolution, seed=seed)
+    labels = np.empty(len(pcs), dtype=int)
+    for i, members in enumerate(communities):
+        labels[list(members)] = i
+    return labels
+
+
+def niche_methods(adata, oracle_k: int) -> dict[str, callable]:
+    """Each method maps (PCs, adjacency) -> labels, so it can be re-run on a
+    shuffled graph for the coherence control."""
+    from nexus_agent.analysis.spatial_domains import _choose_k, _kmeans, augmented_features, cluster_domains
+
+    k_oracle = max(2, min(oracle_k, adata.n_obs // 3))
+    return {
+        "scanpy_louvain": lambda pcs, adj: louvain_labels(pcs),
+        "expr_k4": lambda pcs, adj: _kmeans(pcs, 4),
+        "expr_auto": lambda pcs, adj: _choose_k(pcs)[2],
+        "nexus_kmeans_silhouette": lambda pcs, adj: _choose_k(augmented_features(pcs, adj))[2],
+        "nexus": lambda pcs, adj: cluster_domains(augmented_features(pcs, adj)),
+        "expr_oracle_k": lambda pcs, adj: _kmeans(pcs, k_oracle),
+        "nexus_oracle_k": lambda pcs, adj: _kmeans(augmented_features(pcs, adj), k_oracle),
+    }
+
+
+def compare_niches(name: str, data_dir: Path, *, max_cells: int, seed: int) -> dict:
+    from sklearn.metrics import adjusted_rand_score, normalized_mutual_info_score
+
+    from nexus_agent.analysis.spatial_domains import _pcs, coherence
+
+    spec = spec_for(name)
+    adata = _prepared(name, data_dir, max_cells, seed)
+    truth = adata.obs[spec["label"]].astype(str).to_numpy()
+    coarse = np.array([coarse_label(t) for t in truth])
+    adjacency = adata.obsp["spatial_connectivities"]
+    shuffled = _shuffled_graph(adata, seed)
+    pcs = _pcs(adata)
+    out = {"dataset": name, "seed": seed, "n_labels": int(len(set(truth))), "n_coarse": int(len(set(coarse))), "methods": {}}
+    for method, fn in niche_methods(adata, len(set(truth))).items():
+        started = time.time()
+        labels = fn(pcs, adjacency)
+        shuffled_labels = fn(pcs, shuffled)
+        out["methods"][method] = {
+            "k": int(len(set(labels.tolist()))),
+            "ari": float(adjusted_rand_score(truth, labels)),
+            "nmi": float(normalized_mutual_info_score(truth, labels)),
+            "ari_coarse": float(adjusted_rand_score(coarse, labels)),
+            "coherence": coherence(labels, adjacency),
+            "coherence_gain": coherence(labels, adjacency) - coherence(shuffled_labels, shuffled),
+            "seconds": round(time.time() - started, 2),
+        }
+    return out
+
+
+# ---------------------------------------------------------------------------
+# B. cell typing
+# ---------------------------------------------------------------------------
+
+
+def _score(truth: np.ndarray, called: list[str | None], label_map: dict[str, set[str]]) -> dict:
+    scorable = np.array([t in label_map for t in truth])
+    named = np.array([c is not None for c in called])
+    correct = np.array([bool(c) and t in label_map and c in label_map[t] for t, c in zip(truth, called)])
+    per_class = {}
+    for label in sorted(set(truth[scorable])):
+        idx = truth == label
+        per_class[label] = {"n": int(idx.sum()), "recall": float(correct[idx].mean())}
+    n_scorable = int(scorable.sum())
+    return {
+        "n_scorable": n_scorable,
+        "coverage": float(named[scorable].mean()) if n_scorable else None,
+        "accuracy_named": float(correct[scorable & named].mean()) if (scorable & named).any() else None,
+        "correct_of_all": float(correct[scorable].mean()) if n_scorable else None,
+        "per_class_recall": per_class,
+    }
+
+
+def per_cell_argmax(adata, tissue: str | None) -> list[str | None]:
+    """Naive baseline: each cell takes the type whose marker score is
+    highest, if positive; no clustering, no significance, no margin."""
+    from nexus_agent.analysis.annotation import type_scores
+
+    scores, _measured = type_scores(adata, tissue)
+    if not scores:
+        return [None] * adata.n_obs
+    types = list(scores)
+    matrix = np.vstack([scores[t] for t in types])
+    best = matrix.argmax(axis=0)
+    return [types[b] if matrix[b, i] > 0 else None for i, b in enumerate(best)]
+
+
+def top_marker_overlap(adata, tissue: str | None, *, n_top: int = 10) -> list[str | None]:
+    """What an agent typically writes for annotation: Louvain clusters,
+    each named after the canonical type sharing most genes with the
+    cluster's top-ranked markers. No significance test, margin or
+    abstention beyond "no overlap at all"."""
+    import scanpy as sc
+
+    from nexus_agent.analysis.annotation import candidate_types, parent_type
+    from nexus_agent.analysis.spatial_domains import _pcs
+    from nexus_agent.analysis.species import symbol_key
+
+    work = adata.copy()
+    work.obs["_louvain"] = [str(c) for c in louvain_labels(_pcs(adata))]
+    work.obs["_louvain"] = work.obs["_louvain"].astype("category")
+    sizes = work.obs["_louvain"].value_counts()
+    work = work[work.obs["_louvain"].isin(sizes[sizes >= 3].index)].copy()
+    work.obs["_louvain"] = work.obs["_louvain"].cat.remove_unused_categories()
+    sc.tl.rank_genes_groups(work, "_louvain", method="wilcoxon")
+    types = {t: {symbol_key(g) for g in genes} for t, genes in candidate_types(tissue).items()}
+    call: dict[str, str | None] = {}
+    for group in work.obs["_louvain"].cat.categories:
+        top = {symbol_key(g) for g in work.uns["rank_genes_groups"]["names"][group][:n_top]}
+        best = max(types, key=lambda t: len(types[t] & top))
+        call[group] = parent_type(best) if types[best] & top else None
+    labels = dict(zip(work.obs_names, work.obs["_louvain"].astype(str)))
+    return [call.get(labels.get(cell)) for cell in adata.obs_names]
+
+
+def compare_cell_typing(name: str, data_dir: Path, *, max_cells: int, seed: int) -> dict:
+    from nexus_agent.analysis.annotation import annotate_cells
+
+    spec = spec_for(name)
+    adata = _prepared(name, data_dir, max_cells, seed)
+    truth = adata.obs[spec["label"]].astype(str).to_numpy()
+    label_map = TYPE_LABEL_MAPS.get(name) or {t: m for t in set(truth) if (m := allen_types(t))}
+    nexus, _conf, _clusters, _r = annotate_cells(adata, spec["tissue"])
+    return {
+        "dataset": name,
+        "seed": seed,
+        "methods": {
+            "nexus_cluster_markers": _score(truth, nexus, label_map),
+            "per_cell_argmax": _score(truth, per_cell_argmax(adata, spec["tissue"]), label_map),
+            "agent_style_top_markers": _score(truth, top_marker_overlap(adata, spec["tissue"]), label_map),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# C. enrichment false positives
+# ---------------------------------------------------------------------------
+
+
+def enrichment_false_positives(
+    name: str, data_dir: Path, *, n_trials: int = 50, list_size: int = 30, seed: int = 0
+) -> dict:
+    """Share of random panel gene lists with >= 1 term at FDR < 0.05, per
+    background. Needs network once to fetch the KEGG library."""
+    import anndata as ad
+
+    from nexus_agent.analysis import enrichment
+    from nexus_agent.analysis.enrichment import ENRICHMENT_MAX_FDR, over_representation
+    from nexus_agent.analysis.species import detect_species, symbol_key
+
+    var_names = [str(g) for g in ad.read_h5ad(data_dir / f"{name}.h5ad", backed="r").var_names]
+    species = detect_species(var_names)
+    library = "KEGG_2019_Mouse" if species == "mouse" else "KEGG_2021_Human"
+    gene_sets = enrichment.fetch_library(library, "Mouse" if species == "mouse" else "Human")
+    genome = sorted({g for genes in gene_sets.values() for g in genes} | {symbol_key(g) for g in var_names})
+    # Only panel genes a library knows can ever hit; draw from those so the
+    # comparison isn't diluted by unannotated genes.
+    annotated = {g for genes in gene_sets.values() for g in genes}
+    pool = [g for g in var_names if symbol_key(g) in annotated]
+    rng = np.random.default_rng(seed)
+    size = min(list_size, max(2, len(pool) // 3))
+
+    hits = {"panel": 0, "genome": 0}
+    terms = {"panel": [], "genome": []}
+    for _ in range(n_trials):
+        query = list(rng.choice(pool, size=size, replace=False))
+        for background_name, background in (("panel", var_names), ("genome", genome)):
+            rows = [r for r in over_representation(query, background, gene_sets) if r["fdr"] < ENRICHMENT_MAX_FDR]
+            hits[background_name] += bool(rows)
+            terms[background_name].append(len(rows))
+    return {
+        "dataset": name,
+        "panel_genes": len(var_names),
+        "annotated_panel_genes": len(pool),
+        "library": library,
+        "list_size": size,
+        "n_trials": n_trials,
+        "false_positive_rate": {k: v / n_trials for k, v in hits.items()},
+        "mean_significant_terms": {k: float(np.mean(v)) for k, v in terms.items()},
+    }
+
+
+# ---------------------------------------------------------------------------
+# E. targeted panel vs whole transcriptome, same spots
+# ---------------------------------------------------------------------------
+
+
+def targeted_vs_parent(
+    data_dir: Path,
+    *,
+    targeted: str = "targeted_visium_breast",
+    parent: str = "parent_visium_breast",
+    max_cells: int = 3000,
+    seed: int = 0,
+) -> dict:
+    """10x built the Targeted Visium library from the parent's whole-
+    transcriptome library, so both measure the same spots. Analysing each
+    separately and comparing on the shared spots shows how much a ~1,000-gene
+    panel changes the niches and cell types the system reports."""
+    import anndata as ad
+    from sklearn.metrics import adjusted_rand_score
+
+    from nexus_agent.analysis.annotation import annotate_cells
+    from nexus_agent.analysis.spatial_domains import detect_domains
+    from nexus_agent.analyst.ingestion import normalize, spatial_knn_graph
+
+    a = ad.read_h5ad(data_dir / f"{targeted}.h5ad")
+    b = ad.read_h5ad(data_dir / f"{parent}.h5ad")
+    shared = a.obs_names.intersection(b.obs_names)
+    rng = np.random.default_rng(seed)
+    if len(shared) > max_cells:
+        shared = shared[np.sort(rng.choice(len(shared), size=max_cells, replace=False))]
+    tissue = PLATFORM_DATASETS[targeted]["tissue"]
+    out: dict = {"targeted": targeted, "parent": parent, "shared_spots": int(len(shared)), "runs": {}}
+    labels: dict[str, dict] = {}
+    for name, full in ((targeted, a), (parent, b)):
+        adata = full[shared].copy()
+        normalize(adata)
+        spatial_knn_graph(adata)
+        started = time.time()
+        domains = detect_domains(adata)
+        types, _conf, clusters, _r = annotate_cells(adata, tissue)
+        labels[name] = {"domains": np.asarray(domains.labels), "types": types}
+        out["runs"][name] = {
+            "n_genes": int(full.n_vars),
+            "n_niches": int(domains.n_domains),
+            "stability_ari": float(domains.stability_ari),
+            "coherence": float(domains.coherence),
+            "shuffled_coherence": float(domains.shuffled_coherence),
+            "named_fraction": float(np.mean([t is not None for t in types])),
+            "cell_types": sorted({c["cell_type"] for c in clusters if c["cell_type"] != "Unassigned"}),
+            "seconds": round(time.time() - started, 1),
+        }
+    ta, pa = labels[targeted], labels[parent]
+    both = [i for i, (x, y) in enumerate(zip(ta["types"], pa["types"])) if x and y]
+    out["niche_ari_targeted_vs_parent"] = float(adjusted_rand_score(ta["domains"], pa["domains"]))
+    out["spots_named_in_both"] = len(both) / len(shared)
+    out["type_agreement_where_both_named"] = (
+        float(np.mean([ta["types"][i] == pa["types"][i] for i in both])) if both else None
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# D. end-to-end
+# ---------------------------------------------------------------------------
+
+
+def end_to_end(name: str, data_dir: Path, *, max_cells: int, seed: int = 0) -> dict:
+    """The full agent graph on one dataset (needs Postgres, MinIO, network)."""
+    import uuid
+
+    from nexus_agent.agents.common import latest_message_from
+    from nexus_agent.data.object_store import put_anndata
+    from nexus_agent.graph.build import compile_with_memory
+    from nexus_agent.shared.schemas import AgentName, AnalyticalGoal
+
+    spec = spec_for(name)
+    adata = _load(name, data_dir, max_cells, seed)
+    full_n = int(ad_n_obs(data_dir / f"{name}.h5ad"))
+    if adata.n_obs < full_n:
+        adata.uns["nexus_subsample"] = {"from": full_n, "to": int(adata.n_obs), "seed": seed}
+    run_id = uuid.uuid4()
+    expression_uri = put_anndata(f"benchmark/{run_id}/expression.h5ad", adata)
+    started = time.time()
+    result = compile_with_memory().invoke(
+        {
+            "run_id": run_id,
+            "task_id": uuid.uuid4(),
+            "trace_id": uuid.uuid4(),
+            "goal": AnalyticalGoal(
+                sample_id=f"benchmark-{name}",
+                modalities=["expression"],
+                run_spatial_analysis=True,
+                run_enrichment_analysis=True,
+                tissue=spec["tissue"],
+            ),
+            "history": [],
+            "verdict": None,
+            "force_verdict": None,
+            "stub_confidence_override": None,
+            "image_uri": None,
+            "expression_uri": expression_uri,
+        },
+        config={"configurable": {"thread_id": str(run_id)}, "recursion_limit": 50},
+    )
+    seconds = time.time() - started
+    spatial = latest_message_from(result, AgentName.SPATIAL)
+    biology = latest_message_from(result, AgentName.BIOLOGY)
+    analyst = latest_message_from(result, AgentName.ANALYST)
+    critic = latest_message_from(result, AgentName.CRITIC)
+    qc = latest_message_from(result, AgentName.QC)
+    analysis = spatial.payload.get("analysis", {}) if spatial else {}
+    pathways = [c for c in (biology.payload.get("claims", []) if biology else []) if c.get("source_db") != "stub"]
+    named = [c for c in analyst.payload.get("claims", []) if c.get("cell_type")] if analyst else []
+    verdict = result.get("verdict")
+    annotation = (analyst.payload.get("annotation") or {}) if analyst else {}
+    niches = analysis.get("niches", [])
+    return {
+        "dataset": name,
+        "platform": spec.get("platform"),
+        "tissue": spec.get("tissue"),
+        "n_cells": int(adata.n_obs),
+        "n_genes": int(adata.n_vars),
+        "species": analysis.get("species") or annotation.get("species"),
+        "cell_types": sorted(
+            {c["cell_type"] for c in annotation.get("clusters", []) if c.get("cell_type") not in (None, "Unassigned")}
+        ),
+        "niche_identities": [
+            f"{n['niche']} ({n['fraction']:.0%}): {(n.get('annotation') or {}).get('cell_type', '?')}"
+            for n in niches
+        ],
+        "top_interactions": [
+            f"{c.get('ligand')}->{c.get('receptor')} ({c.get('source')}->{c.get('target')})"
+            for c in analysis.get("communication", [])[:5]
+        ],
+        "verdict": verdict.value if verdict is not None else None,
+        "qc_verdict": result.get("qc_verdict"),
+        "qc_reasons": qc.payload.get("reasoning") if qc else None,
+        "agent_path": [m.from_agent.value for m in result["history"]],
+        "seconds": round(seconds, 1),
+        "confidence": {
+            m.from_agent.value: round(m.confidence, 3)
+            for m in result["history"]
+            if m.from_agent in (AgentName.ANALYST, AgentName.SPATIAL, AgentName.BIOLOGY)
+        },
+        "named_cells": len(named) / max(1, len(analyst.payload.get("claims", [])) if analyst else 1),
+        "n_niches": analysis.get("n_niches"),
+        "spatially_structured": analysis.get("spatially_structured"),
+        "n_interactions": len(analysis.get("communication", [])),
+        "n_pathways": len(pathways),
+        "top_pathways": [f"{c['group']}: {c['pathway']}" for c in pathways[:5]],
+        "flags": [f"{f['subject']}: {f['message']}" for f in (critic.payload.get("plausibility") or {}).get("flags", [])]
+        if critic
+        else [],
+        "report_chars": len(result.get("report_html") or ""),
+    }
+
+
+def ad_n_obs(path: Path) -> int:
+    import anndata as ad
+
+    return ad.read_h5ad(path, backed="r").n_obs
+
+
+# ---------------------------------------------------------------------------
+# aggregation
+# ---------------------------------------------------------------------------
+
+
+def summarize_niches(runs: list[dict]) -> dict:
+    """`{dataset: {method: {metric: (mean, sd)}}}` over seeds."""
+    out: dict[str, dict] = {}
+    for dataset in sorted({r["dataset"] for r in runs}):
+        rows = [r for r in runs if r["dataset"] == dataset]
+        out[dataset] = {}
+        for method in rows[0]["methods"]:
+            out[dataset][method] = {
+                metric: (
+                    float(np.mean([r["methods"][method][metric] for r in rows])),
+                    float(np.std([r["methods"][method][metric] for r in rows])),
+                )
+                for metric in ("k", "ari", "nmi", "ari_coarse", "coherence_gain", "seconds")
+            }
+    return out

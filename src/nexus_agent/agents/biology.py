@@ -158,9 +158,17 @@ def _run_enrichr_local(
         note = " (human gene sets matched by symbol)" if library in CROSS_SPECIES_LIBRARIES.get(species, set()) else ""
         reasoning.append(
             f"{library}{note}: {n_terms} term(s) at FDR < {ENRICHMENT_MAX_FDR} across {len(groups)} group(s), "
-            f"background = the {len(background)} measured genes"
+            f"background = the measured genes each library annotates (of {len(background)} measured)"
         )
     return claims, reasoning, loaded
+
+
+# Pathways and processes only. g:Profiler's default also searches TRANSFAC
+# motifs, miRTarBase, Human Protein Atlas tissue terms, CORUM and GO
+# cellular component; on real samples those came back as "Factor: E2F-4;
+# motif ...", "Seminal vesicle; glandular cells" (for breast tissue) and
+# "extracellular region" -- not findings about the niche's biology.
+GPROFILER_SOURCES = ["GO:BP", "KEGG", "REAC", "WP"]
 
 
 def _run_gprofiler(
@@ -182,7 +190,8 @@ def _run_gprofiler(
             organism=GPROFILER_ORGANISM.get(species, "hsapiens"),
             query={g: [m["gene"] for m in ms] for g, ms in groups.items()},
             background=list(background),
-            domain_scope="custom",
+            domain_scope="custom_annotated",
+            sources=GPROFILER_SOURCES,
             user_threshold=ENRICHMENT_MAX_FDR,
             no_evidences=False,
         )

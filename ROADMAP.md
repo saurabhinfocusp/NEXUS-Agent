@@ -647,16 +647,66 @@ behaviour.
 
 Still open from this work:
 
-- [ ] Domain-count selection by silhouette favours few niches (MERFISH: 2);
-      niche ARI against published Visium regions is 0.20-0.30. A
-      graph-based clusterer (Leiden needs `leidenalg`, not installed) or a
-      resolution sweep scored by stability is the next step.
+- [x] Domain-count selection by silhouette favoured few niches (MERFISH:
+      2); replaced by Louvain on the same features (see below).
 - [ ] Annotation coverage is low on Slide-seqV2 (18%) and on tissues the
       marker list lacks (seqFISH embryo). Reference-based label transfer is
       the real fix; the marker list is a starting point.
 - [ ] Cross-species matching is by symbol case, not an ortholog table.
 - [ ] Critic's plausibility review is advisory; nothing here is calibrated
       against expert judgement yet.
+
+### Multi-platform comparison and fixes from it (2026-12-03)
+
+`benchmark/comparison.py` + `scripts/run_comparison.py`, on the five
+Squidpy sets plus eight fetched by `scripts/fetch_platform_datasets.py`
+(Allen MERFISH, three Xenium panels, Visium lymph node/breast, and a
+Targeted Visium breast panel with its whole-transcriptome parent -- the
+same spots). Experiments: niches vs published labels against baselines
+over 3 seeds (A), cell typing (B), enrichment false positives on random
+gene lists (C), the full graph end to end (D), targeted vs parent (E).
+Fixes it led to:
+
+- [x] **Enrichment universe** (`analysis/enrichment.py`, Biology): the
+      background is the measured genes *that the library annotates*.
+      Against all measured genes, 16-45% of random panel gene lists came
+      back with a significant KEGG term; now 0-4% on all 13 datasets
+      (genome background: up to 100%). g:Profiler uses
+      `domain_scope="custom_annotated"` and only GO:BP/KEGG/Reactome/
+      WikiPathways (its defaults returned TF motifs and tissue-atlas terms).
+- [x] **QC gate** (`agents/qc.py`): scores the share of cells passing
+      per-cell filters (>= 10 counts, log counts within 5 MADs of the
+      median, <= 20% mitochondrial) instead of `1 - mean_mt/20`, which
+      rejected the 10x mouse-brain Visium sample (mean 16% mito). All 13
+      samples now pass (84-100% of cells); a count-degraded copy fails.
+- [x] **Spatial domains** (`analysis/spatial_domains.py`): Louvain on the
+      BANKSY features instead of KMeans with silhouette-chosen k (the
+      silhouette picked 2 domains on both MERFISH brain sets).
+
+Still open from it:
+
+- [x] **Cell-typing coverage** (`analysis/annotation.py`,
+      `cell_markers.json`): fuller canonical marker lists (types scored on
+      a panel need >= 2 measured markers; Moffitt MERFISH scored 4 of 19),
+      `Type|subprogram` entries (cerebellar granule, Purkinje) so a
+      heterogeneous type isn't averaged into a weak score, brain-plausible
+      immune types only (a brain panel's "mast cell markers" were KIT/HDC,
+      both neuronal), and a score floor of 0.2 SD with margin 0.1 instead
+      of 0.5/0.2. Share of all scorable cells named correctly, 2,000 cells,
+      2 seeds: MERFISH 57% -> 75%, Allen MERFISH 48% -> 93%, Slide-seqV2
+      9% -> 31%.
+- [ ] Cell typing still trails a naive baseline on two of three sets:
+      Louvain clusters named by top-marker overlap (what a code-writing
+      agent typically writes), with the same marker list, get 89% / 79% /
+      46% (NEXUS 75% / 93% / 31%). On Slide-seqV2 both are ~50% precise:
+      its beads mix cells. Reference-based label transfer is the real fix.
+- [ ] Targeted vs parent Visium agree on niches (ARI 0.96 on the same
+      spots) but not on cell types: the annotation named 23% vs 4% of
+      spots and no spot both ways alike.
+- [ ] Whole-transcriptome samples report hundreds of terms per niche, led
+      by ribosome/translation housekeeping sets, and Biology's confidence
+      (gene stability) sits near 1.0 there, so it doesn't rank them.
+- [ ] Not yet run on an external agent benchmark (SpatialBench).
 
 ### CI
 

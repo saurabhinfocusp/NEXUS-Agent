@@ -43,7 +43,7 @@ def test_benjamini_hochberg_matches_reference_values():
     np.testing.assert_allclose(benjamini_hochberg(p), [0.02, 0.04, 0.04, 0.02])
 
 
-def test_over_representation_uses_the_measured_genes_as_background():
+def test_over_representation_uses_the_measured_annotated_genes_as_background():
     background = [f"G{i}" for i in range(50)]
     gene_sets = {
         # 3 of its 103 genes were measured: only those 3 count.
@@ -55,10 +55,28 @@ def test_over_representation_uses_the_measured_genes_as_background():
     top = rows[0]
     assert top["term"] == "Mostly unmeasured"
     assert top["set_size"] == 3
-    assert top["background_size"] == 50
+    # Measured AND in some gene set: G0-G2 and G30-G39. G3 (unannotated)
+    # leaves the query as well.
+    assert top["background_size"] == 13
+    assert top["query_size"] == 3
     assert top["overlap"] == ["G0", "G1", "G2"]  # sample spelling, case-insensitive match
     assert top["fdr"] < 0.05
     assert all(r["term"] != "Unrelated" for r in rows)  # zero overlap is never reported
+
+
+def test_over_representation_is_calibrated_on_random_gene_lists():
+    """Random lists carry no biology: <= 5% may come back significant,
+    including when most measured genes are in no gene set at all (the case
+    that made a whole-measured-gene background report ~30% here)."""
+    rng = np.random.default_rng(0)
+    annotated = [f"A{i}" for i in range(300)]
+    background = annotated + [f"U{i}" for i in range(1200)]
+    gene_sets = {f"T{t}": tuple(rng.choice(annotated, size=25, replace=False)) for t in range(80)}
+    hits = sum(
+        any(r["fdr"] < 0.05 for r in over_representation(list(rng.choice(annotated, 20, replace=False)), background, gene_sets))
+        for _ in range(100)
+    )
+    assert hits <= 5
 
 
 # ---------------------------------------------------------------------------

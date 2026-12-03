@@ -59,6 +59,10 @@ dependencies = [
     # Hub (huggingface_hub is already a transitive dependency).
     "open_clip_torch>=2.24",
     "huggingface_hub>=0.20",
+    # Spatial domains (analysis/spatial_domains.py): Louvain community
+    # detection. Already a transitive dependency of scanpy; explicit since
+    # it's imported directly.
+    "networkx>=3.0",
 ]
 
 [project.optional-dependencies]
