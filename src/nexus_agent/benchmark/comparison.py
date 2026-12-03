@@ -73,6 +73,19 @@ PLATFORM_DATASETS: dict[str, dict] = {
     "visium_human_breast": {"platform": "Visium", "tissue": "breast", "label": None},
     "targeted_visium_breast": {"platform": "Targeted Visium", "tissue": "breast", "label": None},
     "parent_visium_breast": {"platform": "Visium", "tissue": "breast", "label": None},
+    # Every 10x chemistry openly downloadable (scripts/fetch_platform_datasets.py).
+    "xenium_prime_human_skin": {"platform": "Xenium Prime 5K", "tissue": "skin", "label": None},
+    "xenium_prime_human_lymph_node": {"platform": "Xenium Prime 5K", "tissue": "lymph node", "label": None},
+    "xenium_prime_mouse_brain": {"platform": "Xenium Prime 5K", "tissue": "brain", "label": None},
+    "visium_mouse_kidney": {"platform": "Visium", "tissue": "kidney", "label": None},
+    "visium_ffpe_human_breast": {"platform": "Visium FFPE", "tissue": "breast", "label": None},
+    "visium_ffpe_mouse_kidney": {"platform": "Visium FFPE", "tissue": "kidney", "label": None},
+    "cytassist_ffpe_human_lung": {"platform": "Visium CytAssist FFPE", "tissue": "lung", "label": None},
+    "cytassist_ffpe_human_colorectal": {"platform": "Visium CytAssist FFPE", "tissue": "intestine", "label": None},
+    "cytassist_ffpe_mouse_brain": {"platform": "Visium CytAssist FFPE", "tissue": "brain", "label": None},
+    "cytassist_ff_mouse_brain": {"platform": "Visium CytAssist FF", "tissue": "brain", "label": None},
+    "visium_hd_mouse_brain": {"platform": "Visium HD (16 um)", "tissue": "brain", "label": None},
+    "visium_hd_human_lung": {"platform": "Visium HD (16 um)", "tissue": "lung", "label": None},
 }
 SQUIDPY_PLATFORMS = {
     "merfish": "MERFISH",
@@ -299,6 +312,52 @@ def compare_cell_typing(name: str, data_dir: Path, *, max_cells: int, seed: int)
     }
 
 
+def annotation_calibration(name: str, data_dir: Path, *, max_cells: int, seed: int) -> dict:
+    """Per named, scorable cell: the confidence the Analyst attaches to its
+    cell-type claim (`annotate_cells`) and whether the call matches the
+    published label. Unnamed cells carry no type claim and are left out."""
+    from nexus_agent.analysis.annotation import annotate_cells
+
+    spec = spec_for(name)
+    adata = _prepared(name, data_dir, max_cells, seed)
+    truth = adata.obs[spec["label"]].astype(str).to_numpy()
+    label_map = TYPE_LABEL_MAPS.get(name) or {t: m for t in set(truth) if (m := allen_types(t))}
+    types, confidences, _clusters, _r = annotate_cells(adata, spec["tissue"])
+    keep = [i for i, (t, c) in enumerate(zip(truth, types)) if c is not None and t in label_map]
+    return {
+        "dataset": name,
+        "seed": seed,
+        "confidence": [float(confidences[i]) for i in keep],
+        "correct": [bool(types[i] in label_map[truth[i]]) for i in keep],
+    }
+
+
+def reliability(confidence: list[float], correct: list[bool], bins: int = 10) -> dict:
+    """Binned reliability table, expected calibration error (bin-size
+    weighted |accuracy - mean confidence|) and the selective-accuracy curve
+    (accuracy of the calls kept at each confidence threshold)."""
+    conf = np.asarray(confidence, dtype=float)
+    ok = np.asarray(correct, dtype=float)
+    edges = np.linspace(0.0, 1.0, bins + 1)
+    idx = np.clip(np.digitize(conf, edges[1:-1]), 0, bins - 1)
+    table = []
+    ece = 0.0
+    for b in range(bins):
+        m = idx == b
+        if not m.any():
+            continue
+        table.append({"lo": float(edges[b]), "hi": float(edges[b + 1]), "n": int(m.sum()),
+                      "mean_confidence": float(conf[m].mean()), "accuracy": float(ok[m].mean())})
+        ece += m.sum() / len(conf) * abs(ok[m].mean() - conf[m].mean())
+    selective = []
+    for t in np.unique(conf):
+        m = conf >= t
+        selective.append({"threshold": float(t), "kept": float(m.mean()), "accuracy": float(ok[m].mean())})
+    return {"n": int(len(conf)), "mean_confidence": float(conf.mean()) if len(conf) else None,
+            "accuracy": float(ok.mean()) if len(conf) else None, "ece": float(ece), "bins": table,
+            "selective": selective}
+
+
 # ---------------------------------------------------------------------------
 # C. enrichment false positives
 # ---------------------------------------------------------------------------
@@ -406,6 +465,65 @@ def targeted_vs_parent(
         float(np.mean([ta["types"][i] == pa["types"][i] for i in both])) if both else None
     )
     return out
+
+
+# ---------------------------------------------------------------------------
+# F. image QC on the dataset's own tissue image
+# ---------------------------------------------------------------------------
+
+IMAGE_QC_MAX_SIDE = 2000
+
+
+def load_image_preview(path: Path, max_side: int = IMAGE_QC_MAX_SIDE) -> np.ndarray:
+    """A <= `max_side` px view of a PNG or a (pyramidal) OME-TIFF: the
+    smallest pyramid level at least that big, else a strided read."""
+    if path.suffix.lower() == ".png":
+        from skimage.io import imread
+
+        image = imread(path)
+    else:
+        import tifffile
+
+        with tifffile.TiffFile(path) as tif:
+            series = tif.series[0]
+            levels = list(getattr(series, "levels", [series]))
+            shapes = [lvl.shape for lvl in levels]
+            pick = len(levels) - 1
+            for i, shape in enumerate(shapes):
+                if max(shape[:2] if shape[-1] in (3, 4) else shape[-2:]) <= max_side * 2:
+                    pick = i
+                    break
+            image = levels[pick].asarray()
+        if image.ndim == 3 and image.shape[0] in (3, 4) and image.shape[-1] not in (3, 4):
+            image = np.moveaxis(image, 0, -1)
+    step = max(1, int(np.ceil(max(image.shape[:2]) / max_side)))
+    return image[::step, ::step]
+
+
+def image_qc(name: str, data_dir: Path, repo_root: Path) -> dict:
+    """The QC agent's image metrics (Laplacian-variance focus, Otsu tissue
+    coverage) on the image `scripts/fetch_platform_datasets.py` recorded."""
+    import anndata as ad
+
+    from nexus_agent.agents.qc import _verdict_for, image_qc_metrics
+
+    record = dict(ad.read_h5ad(data_dir / f"{name}.h5ad", backed="r").uns.get("image") or {})
+    if not record.get("path"):
+        return {"dataset": name, "image": None}
+    path = repo_root / record["path"]
+    started = time.time()
+    image = load_image_preview(path)
+    metrics, score = image_qc_metrics(image)
+    return {
+        "dataset": name,
+        "image": record["path"],
+        "kind": record.get("kind"),
+        "preview_shape": list(image.shape),
+        **metrics,
+        "score": score,
+        "verdict": _verdict_for(score),
+        "seconds": round(time.time() - started, 1),
+    }
 
 
 # ---------------------------------------------------------------------------

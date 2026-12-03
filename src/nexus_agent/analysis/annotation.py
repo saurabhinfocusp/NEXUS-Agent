@@ -20,11 +20,21 @@ Score-based rather than marker-overlap based: a targeted panel measures two
 or three canonical markers per type, too few for an over-representation
 test to reach significance even when the cluster obviously is that type.
 
-Confidence is bootstrap agreement: the group's cells are resampled
-(`N_BOOTSTRAP` times, with replacement) and the call recomputed; the
-confidence is the share of resamples that give the same type and still
-clear the score thresholds. It measures how robust the call is, and is not
-derived from the p-value.
+A group's `confidence` is bootstrap agreement: the group's cells are
+resampled (`N_BOOTSTRAP` times, with replacement) and the call recomputed;
+the share of resamples giving the same type. It measures how reproducible
+the group-level call is, not how likely a given cell is to be that type:
+with hundreds of cells it is ~1.0 even for a mixed cluster.
+
+So the *per-cell* confidence `annotate_cells` returns (what each Analyst
+claim carries) is neighbourhood agreement instead: the share of the cell's
+`CONFIDENCE_NEIGHBORS` nearest cells in expression space whose own
+highest-scoring type is the type called. Measured against published labels
+(`benchmark/comparison.py::annotation_calibration`, 3 x 2,000 cells), its
+expected calibration error is 0.11 / 0.19 / 0.06 on MERFISH / Allen MERFISH
+/ Slide-seqV2, against 0.12 / 0.02 / 0.39 for the bootstrap share -- which
+claimed 0.99 on Slide-seqV2 calls that were right 46% of the time. Where
+it misses, it errs low.
 
 Mouse samples match the human-style marker symbols by case
 (`analysis/species.py`). Thresholds are new engineering values, set on the
@@ -223,11 +233,37 @@ MAX_ANNOTATION_CLUSTERS = 20
 CELLS_PER_CLUSTER_SCALE = 5
 MIN_CELLS_FOR_ANNOTATION = 6
 MIN_CELLS_PER_CLUSTER = 5
+CONFIDENCE_NEIGHBORS = 15
 STABLE_MARKER_FRACTION = 0.6
 # A cell whose cluster could not be named: "unknown", not "confident".
 UNASSESSED_CONFIDENCE = 0.5
 ANNOTATION_CLUSTERING = "kmeans"
 ANNOTATION_RESOLUTION = 1.0
+
+
+def neighbourhood_agreement(adata, cell_types: list[str | None], tissue: str | None) -> np.ndarray:
+    """Per named cell: share of its `CONFIDENCE_NEIGHBORS` nearest cells (in
+    expression PC space, itself excluded) whose own highest-scoring type is
+    the type it was called. Unnamed cells get `UNASSESSED_CONFIDENCE`."""
+    from sklearn.neighbors import NearestNeighbors
+
+    from nexus_agent.analysis.spatial_domains import _pcs
+
+    n = adata.n_obs
+    confidences = np.full(n, UNASSESSED_CONFIDENCE)
+    named = [i for i, t in enumerate(cell_types) if t]
+    scores, _measured = type_scores(adata, tissue)
+    if not named or not scores or n < 2:
+        return confidences
+    entries = list(scores)
+    own = np.array([parent_type(entries[j]) for j in np.vstack([scores[e] for e in entries]).argmax(axis=0)])
+    k = min(CONFIDENCE_NEIGHBORS, n - 1)
+    pcs = _pcs(adata)
+    _dist, neighbours = NearestNeighbors(n_neighbors=k + 1).fit(pcs).kneighbors(pcs[named])
+    for row, i in enumerate(named):
+        others = [j for j in neighbours[row] if j != i][:k]
+        confidences[i] = float(np.mean(own[others] == cell_types[i]))
+    return confidences
 
 
 def annotation_cluster_count(n_cells: int) -> int:
@@ -272,14 +308,10 @@ def annotate_cells(adata, tissue: str | None) -> tuple[list[str | None], np.ndar
     calls = annotate_groups(work, "_cluster", markers, tissue)
 
     cell_types: list[str | None] = []
-    confidences = np.full(n, UNASSESSED_CONFIDENCE)
-    for i, c in enumerate(work.obs["_cluster"]):
+    for c in work.obs["_cluster"]:
         call = calls.get(c)
-        if call and call["cell_type"] != UNASSIGNED:
-            cell_types.append(call["cell_type"])
-            confidences[i] = call["confidence"]
-        else:
-            cell_types.append(None)
+        cell_types.append(call["cell_type"] if call and call["cell_type"] != UNASSIGNED else None)
+    confidences = neighbourhood_agreement(adata, cell_types, tissue)
 
     clusters = []
     for name in sorted(set(work.obs["_cluster"]), key=lambda s: int(s.split("_")[1])):
@@ -302,8 +334,9 @@ def annotate_cells(adata, tissue: str | None) -> tuple[list[str | None], np.ndar
         f"expression-only annotation: KMeans into {k} clusters on expression PCs; each cluster named after the "
         f"canonical-marker score (tissue: {tissue or 'unspecified, all types'}) that is >= {MIN_GROUP_SCORE} SD "
         f"above the sample, beats the runner-up by {MIN_MARGIN}, is significant vs other cells (BH FDR < "
-        f"{ANNOTATION_MAX_FDR}) and is backed by >= 1 significant marker; {named}/{n} cells named; confidence = "
-        f"share of {N_BOOTSTRAP} bootstrap resamples giving the same call",
+        f"{ANNOTATION_MAX_FDR}) and is backed by >= 1 significant marker; {named}/{n} cells named; a cell's "
+        f"confidence = share of its {CONFIDENCE_NEIGHBORS} nearest cells (expression space) whose own top-scoring "
+        f"type is the one called",
         "types: " + ", ".join(f"{c['cluster']}={c['cell_type']} ({c['n_cells']})" for c in clusters),
     ]
     return cell_types, confidences, clusters, reasoning

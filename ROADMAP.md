@@ -695,6 +695,20 @@ Still open from it:
       of 0.5/0.2. Share of all scorable cells named correctly, 2,000 cells,
       2 seeds: MERFISH 57% -> 75%, Allen MERFISH 48% -> 93%, Slide-seqV2
       9% -> 31%.
+- [x] **Calibrated cell-type confidence** (`annotation.py::
+      neighbourhood_agreement`, `scripts/plot_calibration.py`): a claim's
+      confidence was its cluster's bootstrap share, ~1.0 for any cluster of
+      a few hundred cells -- on Slide-seqV2 claims at 0.99 were right 46%
+      of the time (ECE 0.39). It is now the share of the cell's 15
+      expression neighbours whose own top-scoring type is the one called:
+      ECE 0.11 / 0.19 / 0.06 on MERFISH / Allen MERFISH / Slide-seqV2
+      (before 0.12 / 0.02 / 0.39), erring low where it misses, and keeping
+      only high-confidence claims now raises accuracy (Slide-seqV2: 51% of
+      all claims right, ~90% of the top 15%).
+- [ ] Allen MERFISH is now underconfident (claims at ~0.3 are right ~85%
+      of the time). Calibration is measured on three labelled sets only,
+      and for cell types only; niche and pathway confidences have no
+      ground truth here yet.
 - [ ] Cell typing still trails a naive baseline on two of three sets:
       Louvain clusters named by top-marker overlap (what a code-writing
       agent typically writes), with the same marker list, get 89% / 79% /

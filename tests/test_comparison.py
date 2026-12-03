@@ -51,3 +51,36 @@ def test_summarize_niches_mean_and_sd():
     out = summarize_niches([run(0.2), run(0.4)])
     assert np.isclose(out["d"]["m"]["ari"][0], 0.3)
     assert np.isclose(out["d"]["m"]["ari"][1], 0.1)
+
+
+def test_reliability_bins_ece_and_selective_curve():
+    from nexus_agent.benchmark.comparison import reliability
+
+    # 0.9-confidence claims right 9/10 times, 0.3-confidence right 3/10: calibrated.
+    conf = [0.9] * 10 + [0.3] * 10
+    ok = [True] * 9 + [False] + [True] * 3 + [False] * 7
+    r = reliability(conf, ok)
+    assert r["ece"] < 1e-9
+    assert [b["n"] for b in r["bins"]] == [10, 10]
+    top = next(s for s in r["selective"] if s["threshold"] == 0.9)
+    assert top["kept"] == 0.5 and top["accuracy"] == 0.9
+    # Always claiming 1.0 while right half the time: ECE 0.5.
+    assert np.isclose(reliability([1.0] * 4, [True, False, True, False])["ece"], 0.5)
+
+
+def test_cell_confidence_is_neighbourhood_agreement_not_cluster_bootstrap():
+    """A cell called Astrocyte among cells whose own markers say inhibitory
+    neuron gets low confidence, whatever its cluster's call stability."""
+    from nexus_agent.analysis.annotation import neighbourhood_agreement
+
+    rng = np.random.default_rng(0)
+    genes = ["GAD1", "GAD2", "SLC32A1", "AQP4", "GFAP", "SLC1A3"]
+    x = rng.random((40, len(genes)))
+    x[:20, 0:3] += 4
+    x[20:, 3:6] += 4
+    adata = _adata(x, genes)
+    calls = ["Inhibitory neuron"] * 20 + ["Astrocyte"] * 20
+    good = neighbourhood_agreement(adata, calls, "brain")
+    assert good.min() > 0.9
+    wrong = neighbourhood_agreement(adata, ["Astrocyte"] * 20 + ["Astrocyte"] * 20, "brain")
+    assert wrong[:20].max() < 0.2

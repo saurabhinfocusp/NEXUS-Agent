@@ -39,7 +39,7 @@ def main() -> None:
     parser.add_argument("--data-dir", type=Path, default=REPO_ROOT / "data" / "anndata")
     parser.add_argument("--skip-enrichment", action="store_true", help="skip C (needs network once)")
     parser.add_argument("--end-to-end", action="store_true", help="also run D (needs Postgres, MinIO, network)")
-    parser.add_argument("--experiments", default="ABCE", help="letters to run (D also needs --end-to-end)")
+    parser.add_argument("--experiments", default="ABCEF", help="letters to run (D also needs --end-to-end)")
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
 
@@ -48,7 +48,9 @@ def main() -> None:
     if unknown:
         parser.error(f"unknown dataset(s) {unknown}; choose from {', '.join(known)}")
     names = [n for n in names if (args.data_dir / f"{n}.h5ad").exists()]
-    results: dict = {"niches": [], "cell_typing": [], "enrichment": [], "end_to_end": [], "targeted": None}
+    results: dict = {
+        "niches": [], "cell_typing": [], "enrichment": [], "end_to_end": [], "targeted": None, "image_qc": [],
+    }
 
     for name in names:
         has_labels = bool(cmp.spec_for(name).get("label"))
@@ -67,6 +69,12 @@ def main() -> None:
                 results["enrichment"].append(cmp.enrichment_false_positives(name, args.data_dir))
             except Exception as exc:  # network
                 print(f"    skipped: {exc}")
+        if "F" in args.experiments:
+            print(f"[F] image QC {name}", flush=True)
+            try:
+                results["image_qc"].append(cmp.image_qc(name, args.data_dir, REPO_ROOT))
+            except Exception as exc:
+                print(f"    failed: {exc!r}")
         if args.end_to_end:
             print(f"[D] end-to-end {name}", flush=True)
             results["end_to_end"].append(cmp.end_to_end(name, args.data_dir, max_cells=args.max_cells))
@@ -108,6 +116,15 @@ def main() -> None:
         print("\nD. End-to-end agent runs")
         for r in results["end_to_end"]:
             print(json.dumps(r, indent=None))
+
+    if results["image_qc"]:
+        print("\nF. Image QC on each dataset's own tissue image")
+        for r in results["image_qc"]:
+            if r.get("image"):
+                print(f"{r['dataset']:32} {r['kind'][:34]:34} focus={r['image_focus_score']:.4f} "
+                      f"coverage={r['image_tissue_coverage_fraction']:.2f} -> {r['verdict']}")
+            else:
+                print(f"{r['dataset']:32} no image")
 
     if results["targeted"]:
         print("\nE. Targeted panel vs whole transcriptome (same spots)")

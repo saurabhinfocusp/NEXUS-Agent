@@ -54,6 +54,9 @@ python scripts/run_benchmark.py --output examples_out/benchmark.json
 python scripts/fetch_platform_datasets.py
 python scripts/run_comparison.py --platforms --end-to-end --output examples_out/comparison.json
 
+# Reliability plot: is a cell-type claim's confidence the chance it's right?
+python scripts/plot_calibration.py --output examples_out/calibration.png
+
 # Fetch one real HEST-1k sample (image + .h5ad) to exercise the real
 # pipeline path instead of the synthetic stub (needs a HF token, see the
 # script's docstring)

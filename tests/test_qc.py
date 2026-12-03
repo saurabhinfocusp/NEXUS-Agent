@@ -181,3 +181,17 @@ def test_real_image_qc_computes_focus_and_coverage_metrics(monkeypatch):
     assert report.image_focus_score is not None
     assert report.image_tissue_coverage_fraction is not None
     assert result["qc_verdict"] == "fail"  # a blank image has zero focus signal
+
+
+def test_image_coverage_counts_dark_tissue_on_a_bright_brightfield_slide():
+    from nexus_agent.agents.qc import image_qc_metrics
+
+    slide = np.full((100, 100, 3), 0.95)  # bright glass
+    slide[30:70, 30:70] = 0.4  # H&E tissue: darker, 16% of the image
+    metrics, _ = image_qc_metrics(slide)
+    assert abs(metrics["image_tissue_coverage_fraction"] - 0.16) < 0.01
+
+    fluorescence = np.zeros((100, 100))
+    fluorescence[30:70, 30:70] = 1.0  # bright nuclei on a dark field
+    metrics, _ = image_qc_metrics(fluorescence)
+    assert abs(metrics["image_tissue_coverage_fraction"] - 0.16) < 0.01
