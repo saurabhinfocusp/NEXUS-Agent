@@ -39,6 +39,8 @@ def main() -> None:
     parser.add_argument("--data-dir", type=Path, default=REPO_ROOT / "data" / "anndata")
     parser.add_argument("--skip-enrichment", action="store_true", help="skip C (needs network once)")
     parser.add_argument("--end-to-end", action="store_true", help="also run D (needs Postgres, MinIO, network)")
+    parser.add_argument("--report-dir", type=Path, default=REPO_ROOT / "examples_out" / "reports",
+                        help="where D saves each run's report.md, map, tables and HTML (one folder per dataset)")
     parser.add_argument("--experiments", default="ABCEF", help="letters to run (D also needs --end-to-end)")
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
@@ -77,7 +79,7 @@ def main() -> None:
                 print(f"    failed: {exc!r}")
         if args.end_to_end:
             print(f"[D] end-to-end {name}", flush=True)
-            results["end_to_end"].append(cmp.end_to_end(name, args.data_dir, max_cells=args.max_cells))
+            results["end_to_end"].append(cmp.end_to_end(name, args.data_dir, max_cells=args.max_cells, report_dir=args.report_dir))
 
     if "E" in args.experiments and {"targeted_visium_breast", "parent_visium_breast"} <= set(names):
         print("[E] targeted panel vs whole transcriptome", flush=True)

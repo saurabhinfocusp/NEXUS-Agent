@@ -321,6 +321,13 @@ result = graph.invoke(initial_state, config={"configurable": {"thread_id": str(r
 print(result["verdict"])  # Verdict.PASS, .VETO, or .ESCALATE
 for message in result["history"]:
     print(f"{message.from_agent} -> {message.to_agent} (confidence={message.confidence}): {message.payload}")
+
+# Save the report locally: report.md (readable in any Markdown preview),
+# map.png, the per-cell/marker/pathway/interaction tables and evidence.csv
+# as CSVs, and report.html.
+from nexus_agent.report.export import save_report
+
+save_report(result, "examples_out/reports/sample-1")
 ```
 
 Every agent's contract is real (schema-validated `MessageEnvelope`s, a

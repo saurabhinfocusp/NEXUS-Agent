@@ -722,6 +722,38 @@ Still open from it:
       (gene stability) sits near 1.0 there, so it doesn't rank them.
 - [ ] Not yet run on an external agent benchmark (SpatialBench).
 
+**Every open 10x chemistry with an image** (`fetch_platform_datasets.py`
+now also fetches Xenium Prime 5K skin/lymph node/mouse brain, Visium v1
+fresh-frozen and FFPE, CytAssist FFPE/fresh-frozen and Visium HD at 16 um
+bins, with each sample's H&E; `examples_out/comparison_10x*.json`). These
+have no published labels, so only C, D and F apply:
+
+- [x] Enrichment false positives on random panel lists: 0-2% on all 12
+      (genome background: 0-16%).
+- [x] End to end, 3,000 cells/spots each: 12/12 `pass`, QC passing
+      97-100% of cells; Analyst confidence 0.47-0.75, Spatial 0.45-0.78.
+- [x] Image QC: 17 10x H&E images load and all pass except Visium lymph
+      node (`flag`: its hires image is visibly soft). Visium HD's images
+      are in the run-level `_spatial.tar.gz`, not the binned archive; the
+      fetcher now takes them from there.
+- [x] **Kidney was annotated as liver.** `cell_markers.json` had no
+      kidney types and "kidney" used the generic epithelial set, so tubule
+      spots scored highest on `Hepatocyte` (APOA1/SERPINA1/TF are also
+      tubular) and passed Critic's tissue check. Kidney now has its own
+      compartment (proximal tubule, loop of Henle, distal tubule,
+      collecting duct principal and intercalated cells, podocyte);
+      Hepatocyte is liver/tumor only and Basal keratinocyte skin/breast/
+      lung/tumor only. Both mouse kidney samples now map cortex (proximal/
+      distal tubule), outer medulla (loop of Henle), inner medulla
+      (collecting duct) and hilar fat as expected; spots named 35% -> 63%
+      (fresh frozen) and 10% -> 74% (FFPE). There are no published labels
+      to score accuracy against.
+- [ ] Spot-based samples name only 35-78% of spots, and many niches are
+      flagged as mixtures: one 55 um spot holds several cells, so a
+      single per-spot type is the wrong model there (deconvolution is).
+- [ ] Pathway lists on whole-transcriptome samples are still 260-920
+      terms per run, and 6-45 of them are disease/drug-named (flagged).
+
 ### CI
 
 - [x] `.github/workflows/tests.yml` runs the fast suite on pushes to `main`

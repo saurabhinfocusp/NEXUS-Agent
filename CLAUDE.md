@@ -53,6 +53,8 @@ python scripts/run_benchmark.py --output examples_out/benchmark.json
 # docker compose and takes ~5 min per dataset)
 python scripts/fetch_platform_datasets.py
 python scripts/run_comparison.py --platforms --end-to-end --output examples_out/comparison.json
+# (--end-to-end also saves each run's report.md + map + CSVs + HTML to
+# examples_out/reports/<dataset>/ via report/export.py::save_report)
 
 # Reliability plot: is a cell-type claim's confidence the chance it's right?
 python scripts/plot_calibration.py --output examples_out/calibration.png

@@ -531,8 +531,10 @@ def image_qc(name: str, data_dir: Path, repo_root: Path) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def end_to_end(name: str, data_dir: Path, *, max_cells: int, seed: int = 0) -> dict:
-    """The full agent graph on one dataset (needs Postgres, MinIO, network)."""
+def end_to_end(name: str, data_dir: Path, *, max_cells: int, seed: int = 0, report_dir: Path | None = None) -> dict:
+    """The full agent graph on one dataset (needs Postgres, MinIO, network).
+    With `report_dir`, the run's report (Markdown, map, tables, HTML) is
+    saved to `report_dir/<dataset>/` (`report/export.py::save_report`)."""
     import uuid
 
     from nexus_agent.agents.common import latest_message_from
@@ -570,6 +572,11 @@ def end_to_end(name: str, data_dir: Path, *, max_cells: int, seed: int = 0) -> d
         config={"configurable": {"thread_id": str(run_id)}, "recursion_limit": 50},
     )
     seconds = time.time() - started
+    report_path = None
+    if report_dir is not None:
+        from nexus_agent.report.export import save_report
+
+        report_path = str(save_report(result, Path(report_dir) / name))
     spatial = latest_message_from(result, AgentName.SPATIAL)
     biology = latest_message_from(result, AgentName.BIOLOGY)
     analyst = latest_message_from(result, AgentName.ANALYST)
@@ -619,6 +626,7 @@ def end_to_end(name: str, data_dir: Path, *, max_cells: int, seed: int = 0) -> d
         if critic
         else [],
         "report_chars": len(result.get("report_html") or ""),
+        "report_path": report_path,
     }
 
 

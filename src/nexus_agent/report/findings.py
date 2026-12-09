@@ -292,7 +292,10 @@ def _svg_table(spatial: dict) -> str:
     )
 
 
-def _exports(ctx: dict) -> str:
+def export_tables(ctx: dict) -> dict[str, tuple[list[str], list[list]]]:
+    """`{filename: (header, rows)}` for the per-cell calls, markers, pathways
+    and interactions -- embedded as CSV links in the HTML report and written
+    as files beside the Markdown one (`report/export.py`)."""
     niche_by_cell = {c["cell_id"]: c for c in ctx["spatial_claims"]}
     cell_rows = []
     for c in ctx["analyst_claims"]:
@@ -324,14 +327,16 @@ def _exports(ctx: dict) -> str:
         [c["source"], c["target"], c["ligand"], c["receptor"], f"{c['mean']:.3f}", f"{c['fdr']:.3g}"]
         for c in ctx["spatial"].get("communication", [])
     ]
-    links = "".join(
-        [
-            _csv_link("cells.csv", ["cell_id", "cell_type", "cell_type_confidence", "niche", "niche_confidence"], cell_rows),
-            _csv_link("markers.csv", ["group", "gene", "log2fc", "fdr", "stability"], marker_rows),
-            _csv_link("pathways.csv", ["group", "pathway", "library", "p_value", "fdr", "odds_ratio", "genes", "confidence"], pathway_rows),
-            _csv_link("interactions.csv", ["source_niche", "target_niche", "ligand", "receptor", "mean", "fdr"], interaction_rows),
-        ]
-    )
+    return {
+        "cells.csv": (["cell_id", "cell_type", "cell_type_confidence", "niche", "niche_confidence"], cell_rows),
+        "markers.csv": (["group", "gene", "log2fc", "fdr", "stability"], marker_rows),
+        "pathways.csv": (["group", "pathway", "library", "p_value", "fdr", "odds_ratio", "genes", "confidence"], pathway_rows),
+        "interactions.csv": (["source_niche", "target_niche", "ligand", "receptor", "mean", "fdr"], interaction_rows),
+    }
+
+
+def _exports(ctx: dict) -> str:
+    links = "".join(_csv_link(name, header, rows) for name, (header, rows) in export_tables(ctx).items())
     return f"<section><h2>Download tables</h2><ul>{links}</ul></section>" if links else ""
 
 
