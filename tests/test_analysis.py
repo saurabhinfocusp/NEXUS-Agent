@@ -213,6 +213,17 @@ def test_tissue_limits_the_candidate_types():
     assert expected_types(None) is None
 
 
+def test_kidney_has_its_own_epithelia_not_liver_or_skin_types():
+    # Kidney tubule spots used to be called Hepatocyte (APOA1/SERPINA1/TF
+    # are also tubular) because kidney had only the generic epithelial set.
+    kidney = expected_types("kidney")
+    assert {"Proximal tubule", "Loop of Henle", "Collecting duct principal", "Podocyte"} <= kidney
+    assert "Hepatocyte" not in kidney and "Basal keratinocyte" not in kidney
+    assert "Hepatocyte" not in expected_types("lung")
+    assert "Basal keratinocyte" in expected_types("skin")
+    assert "Basal keratinocyte" not in expected_types("intestine")
+
+
 def test_annotate_cells_names_clusters_and_keeps_unnamed_ones_unassessed():
     from nexus_agent.analysis.annotation import UNASSESSED_CONFIDENCE, annotate_cells
 

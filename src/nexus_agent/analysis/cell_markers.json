@@ -191,20 +191,6 @@
         "CDH1",
         "CLDN4",
         "CLDN7"
-      ],
-      "Basal keratinocyte": [
-        "KRT5",
-        "KRT14",
-        "TP63",
-        "KRT15"
-      ],
-      "Hepatocyte": [
-        "ALB",
-        "APOA1",
-        "APOB",
-        "SERPINA1",
-        "TF",
-        "CYP2E1"
       ]
     },
     "immune": {
@@ -299,6 +285,77 @@
         "C1QA",
         "C1QB"
       ]
+    },
+    "hepatic": {
+      "Hepatocyte": [
+        "ALB",
+        "APOA1",
+        "APOB",
+        "SERPINA1",
+        "TF",
+        "CYP2E1"
+      ]
+    },
+    "squamous": {
+      "Basal keratinocyte": [
+        "KRT5",
+        "KRT14",
+        "TP63",
+        "KRT15"
+      ]
+    },
+    "kidney": {
+      "Proximal tubule": [
+        "LRP2",
+        "CUBN",
+        "SLC34A1",
+        "SLC5A2",
+        "SLC5A12",
+        "SLC22A6",
+        "SLC22A8",
+        "SLC13A3",
+        "SLC27A2",
+        "ALDOB"
+      ],
+      "Loop of Henle": [
+        "UMOD",
+        "SLC12A1",
+        "CLDN16",
+        "KCNJ1",
+        "CASR",
+        "PTGER3"
+      ],
+      "Distal tubule": [
+        "SLC12A3",
+        "PVALB",
+        "TRPM6",
+        "CALB1",
+        "SLC8A1"
+      ],
+      "Collecting duct principal": [
+        "AQP2",
+        "AQP3",
+        "SCNN1G",
+        "SCNN1B",
+        "FXYD4",
+        "HSD11B2"
+      ],
+      "Intercalated cell": [
+        "ATP6V1B1",
+        "ATP6V0D2",
+        "ATP6V1G3",
+        "SLC4A1",
+        "SLC26A4",
+        "FOXI1"
+      ],
+      "Podocyte": [
+        "NPHS1",
+        "NPHS2",
+        "PODXL",
+        "WT1",
+        "PTPRO",
+        "CLIC5"
+      ]
     }
   },
   "tissues": {
@@ -317,6 +374,7 @@
       "stromal"
     ],
     "liver": [
+      "hepatic",
       "epithelial",
       "vascular",
       "stromal",
@@ -324,18 +382,21 @@
     ],
     "skin": [
       "epithelial",
+      "squamous",
       "vascular",
       "stromal",
       "immune"
     ],
     "breast": [
       "epithelial",
+      "squamous",
       "vascular",
       "stromal",
       "immune"
     ],
     "lung": [
       "epithelial",
+      "squamous",
       "vascular",
       "stromal",
       "immune"
@@ -347,13 +408,15 @@
       "immune"
     ],
     "kidney": [
-      "epithelial",
+      "kidney",
       "vascular",
       "stromal",
       "immune"
     ],
     "tumor": [
       "epithelial",
+      "squamous",
+      "hepatic",
       "vascular",
       "stromal",
       "immune"
