@@ -73,6 +73,29 @@ class AnalyticalGoal(BaseModel):
     # detection from gene-symbol style (analysis/species.py).
     tissue: str | None = None
     species: Literal["human", "mouse"] | None = None
+    # A labelled reference (single-cell or single-cell-resolution spatial
+    # AnnData, object-store URI) for reference-based cell typing
+    # (analysis/reference.py): label transfer when one row of the sample is
+    # a cell, deconvolution when it is a spot. Without one, Analyst falls
+    # back to canonical-marker annotation.
+    reference_uri: str | None = None
+    reference_label_key: str = "cell_type"
+    # Whether one row of the sample is a cell or a multi-cell spot/bin;
+    # None detects it from the data (analysis/reference.py::is_spot_based).
+    resolution: Literal["cell", "spot"] | None = None
+
+
+def goal_reference(state) -> tuple[str | None, str, str | None]:
+    """`(reference URI, its label column, resolution override)` from a run
+    state's goal."""
+    goal = state.get("goal") if hasattr(state, "get") else None
+    if goal is None:
+        return None, "cell_type", None
+    return (
+        getattr(goal, "reference_uri", None),
+        getattr(goal, "reference_label_key", None) or "cell_type",
+        getattr(goal, "resolution", None),
+    )
 
 
 def goal_context(state) -> tuple[str | None, str | None]:

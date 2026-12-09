@@ -133,6 +133,10 @@ class AnalystClaim(BaseModel):
     # reported beside the claim, not part of `confidence`. None unless
     # Vision used OmiCLIP.
     modality_agreement: float | None = Field(default=None, ge=0.0, le=1.0)
+    # Spot-based data with a reference (analysis/reference.py::deconvolve):
+    # the types making up >= 5% of the spot, largest first. `cell_type` is
+    # then the spot's dominant type, not the identity of one cell.
+    composition: dict[str, float] | None = None
 
 
 def _stub_claim(*, provisional: bool) -> AnalystClaim:
@@ -152,18 +156,105 @@ def _last_vision_message(state: RunState) -> MessageEnvelope:
     raise LookupError("expected a Vision message in history but found none")
 
 
+def _type_summary(cell_types, confidences, proportions=None, types=None) -> list[dict]:
+    """Per called type: how many cells/spots carry it, their mean claim
+    confidence and, for deconvolution, its mean proportion across spots."""
+    summary = []
+    called = np.array([t or "" for t in cell_types])
+    names = types if types is not None else sorted({t for t in called if t})
+    for k, t in enumerate(names):
+        mask = called == t
+        entry = {
+            "cell_type": t,
+            "n_cells": int(mask.sum()),
+            "confidence": float(np.mean(confidences[mask])) if mask.any() else None,
+        }
+        if proportions is not None:
+            entry["mean_proportion"] = float(np.nanmean(proportions[:, k]))
+        summary.append(entry)
+    key = (lambda e: -e["mean_proportion"]) if proportions is not None else (lambda e: -e["n_cells"])
+    return sorted(summary, key=key)
+
+
+def _annotate_with_reference(adata, reference_uri: str, label_key: str, spot_based: bool):
+    """Reference-based typing (`analysis/reference.py`): deconvolution for
+    spot data, label transfer otherwise. Returns `(claims, reasoning,
+    annotation fields)`; raises on an unusable reference."""
+    from nexus_agent.analysis.reference import deconvolve, top_composition, transfer_labels
+    from nexus_agent.data.object_store import get_anndata
+
+    reference = get_anndata(reference_uri)
+    info = {"uri": reference_uri, "label_key": label_key, "n_cells": int(reference.n_obs)}
+    if spot_based:
+        result = deconvolve(adata, reference, label_key)
+        claims = [
+            AnalystClaim(
+                cell_id=str(name),
+                cell_type=dominant,
+                confidence=float(conf),
+                provisional=True,
+                composition=top_composition(row, result.types) or None,
+            )
+            for name, dominant, conf, row in zip(adata.obs_names, result.dominant, result.confidences, result.proportions)
+        ]
+        info.update(
+            n_types=len(result.types),
+            informative_genes=len(result.genes),
+            dropped_types=result.dropped_types,
+        )
+        fields = {
+            "method": "reference deconvolution",
+            "types": _type_summary(result.dominant, result.confidences, result.proportions, result.types),
+        }
+    else:
+        result = transfer_labels(adata, reference, label_key)
+        claims = [
+            AnalystClaim(cell_id=str(name), cell_type=cell_type, confidence=float(conf), provisional=True)
+            for name, cell_type, conf in zip(adata.obs_names, result.cell_types, result.confidences)
+        ]
+        info.update(
+            n_types=len(result.types),
+            shared_genes=len(result.shared_genes),
+            temperature=result.temperature,
+            holdout_accuracy=result.holdout_accuracy,
+            dropped_types=result.dropped_types,
+            named_fraction=float(np.mean([t is not None for t in result.cell_types])) if claims else None,
+        )
+        fields = {"method": "reference label transfer", "types": _type_summary(result.cell_types, result.confidences)}
+    return claims, result.reasoning, {**fields, "reference": info}
+
+
 def _annotate_expression_only(state: RunState, adata, expression_uri: str):
-    """Expression-only cell typing from canonical markers
+    """Expression-only cell typing: from a labelled reference when the goal
+    gives one (`_annotate_with_reference`), else from canonical markers
     (`analysis/annotation.py::annotate_cells`). Single-modality, so every
-    claim is provisional (Art. V §1). A cell whose cluster could not be
-    named keeps `cell_type=None` at the unassessed confidence. Returns
-    `(claims, confidence, reasoning, annotation payload)`."""
+    claim is provisional (Art. V §1). A cell left unnamed keeps
+    `cell_type=None` at the unassessed confidence. Returns `(claims,
+    confidence, reasoning, annotation payload)`."""
     from nexus_agent.analysis.annotation import annotate_cells
+    from nexus_agent.analysis.reference import UNASSESSED_CONFIDENCE, is_spot_based
     from nexus_agent.analysis.species import resolve_species
-    from nexus_agent.shared.schemas import goal_context
+    from nexus_agent.shared.schemas import goal_context, goal_reference
 
     tissue, species_override = goal_context(state)
+    reference_uri, label_key, resolution = goal_reference(state)
+    spot_based = resolution == "spot" if resolution else is_spot_based(adata)
     reasoning = [f"ingested expression-only data ({expression_uri}); no Vision evidence -> provisional (Art. V §1)"]
+    base = {
+        "tissue": tissue,
+        "species": resolve_species(adata.var_names, species_override),
+        "resolution": "spot" if spot_based else "cell",
+    }
+    if reference_uri:
+        try:
+            claims, reference_reasoning, fields = _annotate_with_reference(adata, reference_uri, label_key, spot_based)
+            reasoning.extend(reference_reasoning)
+            confidence = float(np.mean([c.confidence for c in claims])) if claims else UNASSESSED_CONFIDENCE
+            return claims, confidence, reasoning, {**base, **fields, "clusters": []}
+        except Exception as exc:  # noqa: BLE001 -- an unusable reference falls back to markers, said in the report
+            logger.warning("reference-based annotation with %s failed", reference_uri, exc_info=True)
+            reasoning.append(f"reference-based annotation failed ({exc}); fell back to canonical markers")
+            base["reference_error"] = str(exc)
     try:
         cell_types, confidences, clusters, annotation_reasoning = annotate_cells(adata, tissue)
         reasoning.extend(annotation_reasoning)
@@ -176,12 +267,7 @@ def _annotate_expression_only(state: RunState, adata, expression_uri: str):
         AnalystClaim(cell_id=str(name), cell_type=cell_type, confidence=float(conf), provisional=True)
         for name, cell_type, conf in zip(adata.obs_names, cell_types, confidences)
     ]
-    annotation = {
-        "method": "marker over-representation on expression clusters",
-        "tissue": tissue,
-        "species": resolve_species(adata.var_names, species_override),
-        "clusters": clusters,
-    }
+    annotation = {**base, "method": "marker over-representation on expression clusters", "clusters": clusters}
     return claims, float(np.mean(confidences)), reasoning, annotation
 
 

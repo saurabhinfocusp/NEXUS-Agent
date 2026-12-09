@@ -56,6 +56,10 @@ python scripts/run_comparison.py --platforms --end-to-end --output examples_out/
 # (--end-to-end also saves each run's report.md + map + CSVs + HTML to
 # examples_out/reports/<dataset>/ via report/export.py::save_report)
 
+# Reference-based cell typing (label transfer, deconvolution) against
+# published labels and pseudo-spots; --scvi adds scANVI and Stereoscope
+python scripts/run_reference_benchmark.py --scvi --output examples_out/reference_benchmark.json
+
 # Reliability plot: is a cell-type claim's confidence the chance it's right?
 python scripts/plot_calibration.py --output examples_out/calibration.png
 
@@ -209,6 +213,15 @@ special-casing an agent, or the benchmark stops measuring what runs.
 - Spatial domains are Louvain communities of BANKSY-style features, not a
   chosen-k KMeans (silhouette picked 2 domains on MERFISH); `_choose_k`
   survives only as a benchmark baseline.
+- With `AnalyticalGoal.reference_uri`, Analyst types cells from a labelled
+  reference (`analysis/reference.py`) instead of markers: label transfer
+  when a row is a cell, Poisson-mixture deconvolution when it is a spot
+  (`is_spot_based`: Visium-family `uns["platform"]` or spot scale factors).
+  Query features are z-scored with the *reference's* gene statistics --
+  per-dataset z-scoring cost 10-40 points whenever the cell-type mix
+  differed. A spot claim's `cell_type` is its dominant type and
+  `composition` its proportions; reference labels skip the marker-list
+  plausibility checks. Benchmark: `scripts/run_reference_benchmark.py`.
 - `tests/conftest.py` makes OmniPath (ligand-receptor pairs) fail in every
   non-integration test; Enrichr libraries are mocked through
   `analysis.enrichment.fetch_library`, which is `lru_cache`d per process.

@@ -28,8 +28,9 @@ from nexus_agent.report.findings import (
     N_INTERACTIONS_SHOWN,
     N_MARKERS_SHOWN,
     N_PATHWAYS_SHOWN,
-    _cell_type_composition,
     _reportable,
+    cell_type_summary,
+    reference_type_table,
 )
 
 MAX_CLAIMS_LISTED = 200
@@ -75,7 +76,8 @@ def _summary(ctx: dict) -> list[str]:
     spatial, annotation = ctx["spatial"], ctx["annotation"]
     out = ["## Summary", ""]
     n_cells = spatial.get("n_cells") or len(ctx["analyst_claims"])
-    sample = f"{n_cells} cells"
+    unit = "spots" if ctx["annotation"].get("resolution") == "spot" else "cells"
+    sample = f"{n_cells} {unit}"
     n_genes = spatial.get("n_genes") or ctx["biology"].get("background_size")
     if n_genes:
         sample += f" x {n_genes} genes"
@@ -89,15 +91,11 @@ def _summary(ctx: dict) -> list[str]:
         sample += f" (random subsample of {spatial['subsampled_from']})"
     out.append(f"- **Sample:** {_md(sample)}")
 
-    composition = _cell_type_composition(ctx["analyst_claims"])
-    named = [(t, n) for t, n in composition if t != "Unassigned"]
+    method, named, unassigned = cell_type_summary(ctx)
     if named:
-        total = sum(n for _, n in composition)
-        top = ", ".join(f"{_md(t)} {n / total:.0%}" for t, n in named[:6])
-        unassigned = dict(composition).get("Unassigned", 0)
+        top = ", ".join(f"{_md(t)} {share:.0%}" for t, share in named[:6])
         out.append(
-            f"- **Cell types** (marker-based, provisional): {top}"
-            + (f"; {unassigned / total:.0%} unassigned" if unassigned else "")
+            f"- **Cell types** ({_md(method)}): {top}" + (f"; {unassigned:.0%} unassigned" if unassigned else "")
         )
 
     if spatial.get("niches"):
@@ -227,6 +225,11 @@ def _niches(ctx: dict) -> list[str]:
 
 
 def _cell_types(annotation: dict) -> list[str]:
+    table = reference_type_table(annotation)
+    if table is not None:
+        title, explanation, header, rows = table
+        body = [[_tiered(_md(cells[0]), conf), *[_md(v) for v in cells[1:]], _pct(conf)] for cells, conf in rows]
+        return [f"## {title}", "", f"*{_md(explanation)}*", "", _table(header, body), ""]
     clusters = annotation.get("clusters") or []
     if not clusters:
         return []

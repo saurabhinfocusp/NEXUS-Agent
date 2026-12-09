@@ -101,6 +101,53 @@ def _cell_type_composition(analyst_claims: list[dict]) -> list[tuple[str, int]]:
     return sorted(counts.items(), key=lambda kv: -kv[1])
 
 
+_TYPING_METHOD_LABELS = {
+    "reference label transfer": "reference label transfer",
+    "reference deconvolution": "deconvolved from a reference",
+}
+
+
+def cell_type_summary(ctx: dict) -> tuple[str, list[tuple[str, float]], float]:
+    """`(method label, [(type, share)] for named types, unassigned share)`
+    for the executive summary: a deconvolved sample's mean proportions,
+    else the share of cells called each type."""
+    annotation = ctx["annotation"]
+    label = _TYPING_METHOD_LABELS.get(annotation.get("method"), "marker-based") + ", provisional"
+    if annotation.get("method") == "reference deconvolution":
+        shares = [(t["cell_type"], t["mean_proportion"]) for t in annotation.get("types", [])]
+        return label, [(t, v) for t, v in shares if v and v > 0], 0.0
+    composition = _cell_type_composition(ctx["analyst_claims"])
+    total = sum(n for _, n in composition) or 1
+    named = [(t, n / total) for t, n in composition if t != "Unassigned"]
+    return label, named, dict(composition).get("Unassigned", 0) / total
+
+
+def reference_type_table(annotation: dict) -> tuple[str, str, list[str], list[tuple[list[str], float | None]]] | None:
+    """`(title, explanation, header, [(cells, confidence)])` for the
+    reference-based typing table, or None for marker-based annotation."""
+    types = annotation.get("types") or []
+    reference = annotation.get("reference") or {}
+    if not types or not reference:
+        return None
+    source = f"reference of {reference.get('n_types')} types ('{reference.get('label_key')}')"
+    if annotation.get("method") == "reference deconvolution":
+        return (
+            "Cell-type composition (deconvolved, provisional)",
+            f"Each spot's counts fitted as a mixture of the {source}'s expression profiles. Mean proportion is "
+            "across all spots; spots dominated = spots where the type has the largest share; confidence = share "
+            "of gene-bootstrap refits keeping that type dominant.",
+            ["cell type", "mean proportion", "spots dominated", "confidence"],
+            [([t["cell_type"], _pct(t.get("mean_proportion")), str(t["n_cells"])], t.get("confidence")) for t in types],
+        )
+    return (
+        "Cell types (reference label transfer, provisional)",
+        f"Each cell labelled by a classifier trained on the {source}; confidence = its probability, calibrated "
+        "on held-out reference cells. Cells below 50% are left unassigned.",
+        ["cell type", "cells", "confidence"],
+        [([t["cell_type"], str(t["n_cells"])], t.get("confidence")) for t in types],
+    )
+
+
 def _reportable(niche: dict, flagged: set[str]) -> bool:
     return niche["niche"] not in flagged
 
@@ -109,7 +156,8 @@ def _executive_summary(ctx: dict) -> str:
     spatial, annotation = ctx["spatial"], ctx["annotation"]
     lines: list[str] = []
     n_cells = spatial.get("n_cells") or len(ctx["analyst_claims"])
-    sample = f"{n_cells} cells"
+    unit = "spots" if ctx["annotation"].get("resolution") == "spot" else "cells"
+    sample = f"{n_cells} {unit}"
     if spatial.get("n_genes") or ctx["biology"].get("background_size"):
         sample += f" x {spatial.get('n_genes') or ctx['biology'].get('background_size')} genes"
     species = spatial.get("species") or annotation.get("species") or ctx["biology"].get("species")
@@ -123,15 +171,12 @@ def _executive_summary(ctx: dict) -> str:
         sample += f" (random subsample of {spatial['subsampled_from']})"
     lines.append(f"<li><b>Sample:</b> {_e(sample)}</li>")
 
-    composition = _cell_type_composition(ctx["analyst_claims"])
-    named = [(t, n) for t, n in composition if t != "Unassigned"]
+    method, named, unassigned = cell_type_summary(ctx)
     if named:
-        total = sum(n for _, n in composition)
-        top = ", ".join(f"{_e(t)} {n / total:.0%}" for t, n in named[:6])
-        unassigned = dict(composition).get("Unassigned", 0)
+        top = ", ".join(f"{_e(t)} {share:.0%}" for t, share in named[:6])
         lines.append(
-            f"<li><b>Cell types</b> (marker-based, provisional): {top}"
-            + (f"; {unassigned / total:.0%} unassigned" if unassigned else "")
+            f"<li><b>Cell types</b> ({_e(method)}): {top}"
+            + (f"; {unassigned:.0%} unassigned" if unassigned else "")
             + "</li>"
         )
 
@@ -252,6 +297,20 @@ def _niche_card(niche: dict, ctx: dict) -> str:
 
 
 def _cell_type_table(annotation: dict) -> str:
+    table = reference_type_table(annotation)
+    if table is not None:
+        title, explanation, header, rows = table
+        body = "".join(
+            f'<tr style="{_TIER_STYLES[_tier_for(conf)] if conf is not None else _TIER_STYLES["low"]}">'
+            + "".join(f"<td>{_e(v)}</td>" for v in cells)
+            + f"<td>{_pct(conf)}</td></tr>"
+            for cells, conf in rows
+        )
+        head = "".join(f"<th>{_e(h)}</th>" for h in header)
+        return (
+            f'<section><h2>{_e(title)}</h2><p class="nx-muted">{_e(explanation)}</p>'
+            f'<table class="nx-table"><tr>{head}</tr>{body}</table></section>'
+        )
     clusters = annotation.get("clusters") or []
     if not clusters:
         return ""
@@ -327,12 +386,18 @@ def export_tables(ctx: dict) -> dict[str, tuple[list[str], list[list]]]:
         [c["source"], c["target"], c["ligand"], c["receptor"], f"{c['mean']:.3f}", f"{c['fdr']:.3g}"]
         for c in ctx["spatial"].get("communication", [])
     ]
-    return {
+    composition_rows = [
+        [c["cell_id"], t, f"{share:.3f}"] for c in ctx["analyst_claims"] for t, share in (c.get("composition") or {}).items()
+    ]
+    tables = {
         "cells.csv": (["cell_id", "cell_type", "cell_type_confidence", "niche", "niche_confidence"], cell_rows),
         "markers.csv": (["group", "gene", "log2fc", "fdr", "stability"], marker_rows),
         "pathways.csv": (["group", "pathway", "library", "p_value", "fdr", "odds_ratio", "genes", "confidence"], pathway_rows),
         "interactions.csv": (["source_niche", "target_niche", "ligand", "receptor", "mean", "fdr"], interaction_rows),
     }
+    if composition_rows:
+        tables["composition.csv"] = (["spot_id", "cell_type", "proportion"], composition_rows)
+    return tables
 
 
 def _exports(ctx: dict) -> str:
