@@ -293,6 +293,16 @@ def fetch_visium_hd(name: str, spec: dict, full_res: bool):
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     with tar.extractfile(member) as src, dest.open("wb") as out:
                         shutil.copyfileobj(src, out, length=1 << 22)
+    # The binned archive holds each bin size's positions and scale factors
+    # but no images; Space Ranger HD ships those in the run-level spatial
+    # archive. Its hires image shares the bins' tissue_hires_scalef.
+    hires = target / "spatial" / "tissue_hires_image.png"
+    if not hires.exists():
+        archive = _download(f"{TENX}/{spec['stem']}_spatial.tar.gz", folder / "spatial.tar.gz")
+        if not (folder / "spatial").exists():
+            _extract_tar(archive, folder)
+        if (folder / "spatial" / "tissue_hires_image.png").exists():
+            shutil.copyfile(folder / "spatial" / "tissue_hires_image.png", hires)
     return _read_spaceranger(target, target / "filtered_feature_bc_matrix.h5")
 
 
