@@ -351,6 +351,10 @@ existed is `LEGACY_FUSION_SPACE_ID` (fixed seed + VGG16). A pretrained base
 records its encoder, and Analyst raises if Vision used a different one.
 With a pretrained base, expression features come from its gene-indexed
 projector, never from a per-sample PCA.
+The fixed-seed base is untrained, so the fused path is experimental:
+its claims are `provisional` and the report says so (`ActiveFusion.trained`,
+Analyst's `payload["fusion"]`). Don't mark fused claims final without a
+trained base.
 
 ### The LLM layer is optional and cannot make claims
 

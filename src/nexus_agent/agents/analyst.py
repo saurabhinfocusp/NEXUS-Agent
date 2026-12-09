@@ -76,6 +76,15 @@ class ActiveFusion:
     base_id: str
     space_id: str
 
+    @property
+    def trained(self) -> bool:
+        """False for the fixed-seed base: its weights were never trained, so
+        what it outputs is a random projection of the two modalities, not a
+        learned fusion of them."""
+        from nexus_agent.analyst.pretrain import FIXED_SEED_BASE_ID
+
+        return self.base_id != FIXED_SEED_BASE_ID
+
 
 def active_fusion_base(morphology_model_version: str) -> ActiveFusion:
     """The fusion base this deployment runs, for embeddings from the Vision
@@ -185,7 +194,7 @@ def _ingest_and_fuse(state: RunState, expression_uri: str, vision_ran: bool):
 
     if not vision_ran:
         claims, confidence, reasoning, _annotation = _annotate_expression_only(state, adata, expression_uri)
-        return claims, confidence, reasoning, []
+        return claims, confidence, reasoning, [], None
 
     vision_cells = _last_vision_message(state).payload["cells"]  # list[dict], VisionCellRecord.model_dump()
 
@@ -235,6 +244,7 @@ def _ingest_and_fuse(state: RunState, expression_uri: str, vision_ran: bool):
         )
     else:
         base_reasoning.append("untrained fixed-seed weights: the fused representation carries no learned biology")
+    fusion_status = {"base_id": active.base_id, "space_id": fusion_space_id, "trained": active.trained}
     fused_records = fuse(vision_cells, adata, model=fusion_model, expression_features=expression_features)
 
     # Phase 5 (Art. XII §6): predict cell_type from the latest *promoted*
@@ -249,8 +259,18 @@ def _ingest_and_fuse(state: RunState, expression_uri: str, vision_ran: bool):
     )
     from nexus_agent.shared.config import settings as _settings
 
+    # Art. V §1 makes a claim final only once both modalities are *fused*.
+    # The fixed-seed base mixes them through random weights, which is not a
+    # fusion anyone has validated, so its claims stay provisional and the
+    # fused path is reported as experimental until a trained base is set.
+    provisional = not active.trained
     reasoning = [
-        f"fused {len(fused_records)} cell(s) from Vision + expression data ({expression_uri}) (Art. V §1: not provisional)",
+        f"fused {len(fused_records)} cell(s) from Vision + expression data ({expression_uri})"
+        + (
+            " with an untrained fusion base: experimental, so every claim is provisional (Art. V §1)"
+            if provisional
+            else " (Art. V §1: not provisional)"
+        ),
         *base_reasoning,
     ]
 
@@ -283,7 +303,7 @@ def _ingest_and_fuse(state: RunState, expression_uri: str, vision_ran: bool):
             cell_type=cell_type,
             spatial_domain=domain,
             confidence=float(min(d_conf, type_conf) if type_conf is not None else d_conf),
-            provisional=False,
+            provisional=provisional,
             modality_agreement=None if agreement is None or np.isnan(agreement[i]) else float(agreement[i]),
         )
         for i, (r, domain, d_conf, (cell_type, type_conf)) in enumerate(
@@ -306,7 +326,7 @@ def _ingest_and_fuse(state: RunState, expression_uri: str, vision_ran: bool):
         }
         for r in fused_records
     ]
-    return claims, confidence, reasoning, provenance_records
+    return claims, confidence, reasoning, provenance_records, fusion_status
 
 
 def _modality_agreement(vision_cells: list[dict], adata, morphology_version: str, reasoning: list[str]):
@@ -366,6 +386,7 @@ def analyst_node(state: RunState) -> dict:
     expression_uri = state.get("expression_uri")
 
     annotation = None
+    fusion_status = None
     if expression_uri and not vision_ran:
         from nexus_agent.analyst.ingestion import normalize
         from nexus_agent.data.object_store import get_anndata
@@ -375,7 +396,9 @@ def analyst_node(state: RunState) -> dict:
         claims, confidence, reasoning, annotation = _annotate_expression_only(state, adata, expression_uri)
         provenance_records = []
     elif expression_uri:
-        claims, confidence, reasoning, provenance_records = _ingest_and_fuse(state, expression_uri, vision_ran)
+        claims, confidence, reasoning, provenance_records, fusion_status = _ingest_and_fuse(
+            state, expression_uri, vision_ran
+        )
     else:
         claims = [_stub_claim(provisional=not vision_ran)]
         confidence, reasoning = resolve_stub_confidence(state, AgentName.ANALYST, default=0.5, retry_confidence=0.6)
@@ -391,6 +414,8 @@ def analyst_node(state: RunState) -> dict:
     }
     if annotation is not None:
         payload["annotation"] = annotation
+    if fusion_status is not None:
+        payload["fusion"] = fusion_status
 
     envelope = build_envelope(
         state,

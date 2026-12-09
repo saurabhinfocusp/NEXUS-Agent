@@ -197,7 +197,7 @@ def test_analyst_attaches_agreement_when_cells_were_embedded_with_omiclip(monkey
     monkeypatch.setattr("nexus_agent.learning.celltyping.latest_promoted_checkpoint_bytes", lambda dsn: None)
     from nexus_agent.agents.analyst import _ingest_and_fuse
 
-    claims, _confidence, reasoning, _provenance = _ingest_and_fuse(state, "s3://fake/expr.h5ad", vision_ran=True)
+    claims, _confidence, reasoning, _provenance, _fusion = _ingest_and_fuse(state, "s3://fake/expr.h5ad", vision_ran=True)
 
     agreement = np.array([c.modality_agreement for c in claims])
     assert (agreement[population == 0] == 1.0).all()

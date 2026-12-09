@@ -17,8 +17,9 @@ Checks:
   on shuffled coordinates;
 - a niche's marker-based identity disagreeing with its dominant cell type.
 
-Plus limitations that follow from the input (single modality, cross-species
-gene sets, targeted panel, subsampling, no tissue given).
+Plus limitations that follow from the input (single modality, untrained
+image-expression fusion, cross-species gene sets, targeted panel,
+subsampling, no tissue given).
 """
 
 from __future__ import annotations
@@ -129,9 +130,16 @@ def review(
         )
 
     # Limitations.
+    fusion = (analyst_payload or {}).get("fusion") or {}
     if not image_used:
         limitations.append(
             "No image was fused: every cell-type call is single-modality and provisional (Art. V §1)."
+        )
+    elif fusion and not fusion.get("trained"):
+        limitations.append(
+            "Image-expression fusion is experimental: the fusion network is untrained (fixed random "
+            "weights), so its spatial domains mix the two modalities through an arbitrary projection, "
+            "and every Analyst claim is provisional (Art. V §1)."
         )
     species = spatial.get("species") or biology.get("species") or annotation.get("species")
     if species == "mouse":

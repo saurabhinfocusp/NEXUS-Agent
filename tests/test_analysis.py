@@ -316,6 +316,23 @@ def test_plausibility_flags_condition_terms_implausible_types_and_weak_niches():
         assert expected in limits
 
 
+def test_untrained_fusion_is_reported_as_experimental_and_a_trained_one_is_not():
+    from nexus_agent.analysis.plausibility import review
+
+    def limits(trained):
+        result = review(
+            analyst_payload={"claims": [], "fusion": {"base_id": "b", "space_id": "b|v", "trained": trained}},
+            spatial_payload=None,
+            biology_payload=None,
+            tissue="brain",
+            image_used=True,
+        )
+        return " ".join(result["limitations"])
+
+    assert "fusion is experimental" in limits(False)
+    assert "experimental" not in limits(True)
+
+
 # ---------------------------------------------------------------------------
 # finding-based report
 # ---------------------------------------------------------------------------

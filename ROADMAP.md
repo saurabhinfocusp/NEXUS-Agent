@@ -565,6 +565,12 @@ live API.**
       between samples without it. **No pretrained base ships and none has
       been trained on real data** -- the default is still the fixed-seed
       untrained base until `FUSION_CHECKPOINT_URI` is set.
+- [x] **Untrained fusion is labelled experimental.** With the fixed-seed
+      base, fused claims are `provisional` (Art. V §1: random weights are not
+      a fusion), Analyst's payload carries `fusion.trained = false`, and the
+      report lists it as a limitation. A trained base at
+      `FUSION_CHECKPOINT_URI` lifts all three. Pretraining one on real
+      tissue waits on spot-level Vision (see the open items below).
 - [x] **Fusion-base id.** Provenance rows and cell-type checkpoints record
       the base their embeddings came from. Analyst and Critic's SHAP ignore
       a promoted checkpoint trained on another base, and the fine-tune cycle
