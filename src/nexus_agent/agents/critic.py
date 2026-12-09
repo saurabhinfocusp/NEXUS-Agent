@@ -45,6 +45,8 @@ logger = logging.getLogger(__name__)
 
 # Phase 4 (Art. XII §5): new engineering value, not an Article XII number.
 CRITIC_XAI_VERSION = "0.1.0"
+# Evidence rows written per insert batch (one per claim; ~60k for a 30k-cell run).
+EVIDENCE_BATCH_SIZE = 5000
 
 
 def _default_verdict(confidence: float) -> Verdict:
@@ -65,6 +67,35 @@ def _claim_type_for(claim: dict) -> str:
     if claim.get("spatial_domain"):
         return "spatial_domain_definition"
     return "biomarker_association"
+
+
+def _shap_inputs(adata, projector, vision_cells: list[dict]):
+    """What SHAP needs for every cell, built once per run rather than per
+    claim: the dense expression matrix, the expression -> fusion-input
+    transform, and each cell's row. Per claim, the matrix copy, a linear
+    scan for the row and (without a pretrained projector) a PCA refit made
+    evidence quadratic in the number of cells."""
+    from sklearn.decomposition import PCA
+
+    expression_matrix = np.asarray(adata.X, dtype=np.float64)
+    index_by_cell = {c["cell_id"]: i for i, c in enumerate(vision_cells)}
+    if projector is not None:
+        var_names = list(adata.var_names)
+
+        def transform(x):
+            return projector.transform_matrix(x, var_names)
+
+    else:
+        n_comps = max(1, min(50, adata.n_obs - 1, adata.n_vars - 1))
+        pca = PCA(n_components=n_comps).fit(expression_matrix)
+
+        def transform(x):
+            out = pca.transform(x)
+            if out.shape[1] < 50:
+                out = np.concatenate([out, np.zeros((out.shape[0], 50 - out.shape[1]))], axis=1)
+            return out
+
+    return expression_matrix, transform, index_by_cell
 
 
 def _generate_evidence_bundles(state: RunState) -> None:
@@ -99,7 +130,7 @@ def _generate_evidence_bundles(state: RunState) -> None:
         return  # stub path: no real Analyst evidence to explain at all
 
     from nexus_agent.shared.config import settings
-    from nexus_agent.xai.claims_evidence import ClaimEvidenceBundle, store_evidence_bundle
+    from nexus_agent.xai.claims_evidence import ClaimEvidenceBundle, store_evidence_bundles, with_heatmap
     from nexus_agent.xai.literature_rag import HashingLiteratureEmbedder, retrieve_citations
 
     produced: list[tuple[AgentName, dict]] = []
@@ -165,6 +196,10 @@ def _generate_evidence_bundles(state: RunState) -> None:
         classifier_head = None
 
     literature_embedder = HashingLiteratureEmbedder()
+    # Per-cell claims share a handful of subjects (one per cell type or
+    # niche), so each distinct query is retrieved once, not once per cell.
+    citations_by_query: dict[str, object] = {}
+    bundles: list[ClaimEvidenceBundle] = []
 
     # Heatmaps explain the encoder that actually embedded the cells. For
     # OmiCLIP, each cell's map targets its own gene-sentence latent, so it
@@ -192,6 +227,7 @@ def _generate_evidence_bundles(state: RunState) -> None:
         except Exception:
             logger.warning("could not prepare heatmap inputs for run %s", state["run_id"], exc_info=True)
 
+    shap_inputs = None  # built on the first claim that needs SHAP, then reused
     for agent, claim in produced:
         raw_id = claim["cell_id"]
         claim_id = evidence_claim_id(agent, raw_id)
@@ -237,30 +273,12 @@ def _generate_evidence_bundles(state: RunState) -> None:
         if adata is not None and classifier_head is not None and cell is not None:
             artifacts_expected.append("shap")
             try:
-                from sklearn.decomposition import PCA
-
                 from nexus_agent.xai.shap_explain import shap_gene_importance
 
-                cell_index = next(i for i, c in enumerate(vision_cells) if c["cell_id"] == raw_id)
-                expression_matrix = np.asarray(adata.X, dtype=np.float64)
-                target_expression = expression_matrix[cell_index]
-
-                if projector is not None:
-                    var_names = list(adata.var_names)
-
-                    def _pca_transform(x, _projector=projector, _var_names=var_names):
-                        return _projector.transform_matrix(x, _var_names)
-
-                else:
-                    n_comps = max(1, min(50, adata.n_obs - 1, adata.n_vars - 1))
-                    pca = PCA(n_components=n_comps).fit(expression_matrix)
-
-                    def _pca_transform(x, _pca=pca, _n_comps=n_comps):
-                        out = _pca.transform(x)
-                        if out.shape[1] < 50:
-                            pad = np.zeros((out.shape[0], 50 - out.shape[1]))
-                            out = np.concatenate([out, pad], axis=1)
-                        return out
+                if shap_inputs is None:
+                    shap_inputs = _shap_inputs(adata, projector, vision_cells)
+                expression_matrix, _pca_transform, index_by_cell = shap_inputs
+                target_expression = expression_matrix[index_by_cell[raw_id]]
 
                 shap_top_genes = shap_gene_importance(
                     fusion_model,
@@ -291,7 +309,10 @@ def _generate_evidence_bundles(state: RunState) -> None:
                 or claim_type
             )
             query_text = f"{subject} in spatial biology"
-            result = retrieve_citations(settings.postgres_dsn, query_text, literature_embedder)
+            result = citations_by_query.get(query_text)
+            if result is None:
+                result = retrieve_citations(settings.postgres_dsn, query_text, literature_embedder)
+                citations_by_query[query_text] = result
             citations = [c.model_dump(mode="json") for c in result.citations] or None
             no_literature_retrieved = result.no_supporting_literature_retrieved
             artifacts_present.append("citation")
@@ -311,16 +332,22 @@ def _generate_evidence_bundles(state: RunState) -> None:
             component_version=CRITIC_XAI_VERSION,
         )
         try:
-            store_evidence_bundle(
-                settings.postgres_dsn,
-                state["run_id"],
-                state["task_id"],
-                bundle,
-                heatmap_array=heatmap_array,
-            )
+            bundle = with_heatmap(state["run_id"], bundle, heatmap_array)
         except Exception:
-            # best-effort persistence; a failed store here doesn't block the run
-            logger.warning("could not store evidence bundle for claim %s", claim_id, exc_info=True)
+            # best-effort: the bundle is still stored, without its heatmap
+            logger.warning("could not store the heatmap for claim %s", claim_id, exc_info=True)
+        bundles.append(bundle)
+
+    # One connection for the whole run, in chunks so one bad chunk doesn't
+    # lose every claim's evidence (best-effort persistence, see CLAUDE.md).
+    for start in range(0, len(bundles), EVIDENCE_BATCH_SIZE):
+        chunk = bundles[start : start + EVIDENCE_BATCH_SIZE]
+        try:
+            store_evidence_bundles(settings.postgres_dsn, state["run_id"], state["task_id"], chunk)
+        except Exception:
+            logger.warning(
+                "could not store evidence bundles %s..%s", chunk[0].claim_id, chunk[-1].claim_id, exc_info=True
+            )
 
 
 def _plausibility_review(state: RunState) -> dict | None:

@@ -87,6 +87,38 @@ def escalated_message(state: RunState) -> MessageEnvelope:
     return history[-1]
 
 
+def assemble_report(state: RunState):
+    """The confidence-weighted `Report` (every claim with its stored
+    evidence), or None when there are no claims. Shared by `_report_node`
+    and `report/export.py::save_report`, so the HTML and the Markdown
+    report describe the same claims."""
+    claims_raw = collect_report_claims(state)
+    if not claims_raw:
+        return None
+
+    from nexus_agent.report.build import ReportClaimInput, render_report
+    from nexus_agent.shared.config import settings
+    from nexus_agent.xai.claims_evidence import fetch_evidence_bundles
+
+    report_claims = [ReportClaimInput(**c) for c in claims_raw]
+
+    try:
+        bundles = fetch_evidence_bundles(settings.postgres_dsn, state["run_id"], [c.claim_id for c in report_claims])
+    except Exception:
+        logger.warning("could not fetch evidence bundles for run %s", state["run_id"], exc_info=True)
+        bundles = {}
+    evidence_by_claim_id: dict[str, dict] = {
+        claim_id: {
+            "heatmap_uri": bundle.heatmap_uri,
+            "shap_top_genes": bundle.shap_top_genes,
+            "citations": bundle.citations,
+            "no_literature_retrieved": bundle.no_literature_retrieved,
+        }
+        for claim_id, bundle in bundles.items()
+    }
+    return render_report(state["run_id"], state["task_id"], report_claims, evidence_by_claim_id)
+
+
 def _report_node(state: RunState) -> dict:
     """Real report assembly (Phase 4, Art. VI §2-3) once Analyst produced real
     claims; on the Phase 0/1 stub path (no claims, or no evidence bundles
@@ -95,32 +127,12 @@ def _report_node(state: RunState) -> dict:
     if not (state.get("image_uri") or state.get("expression_uri")):
         return {}  # Phase 0/1 stub path: unchanged, no-op (no real infra touched)
 
-    claims_raw = collect_report_claims(state)
-    if not claims_raw:
+    report = assemble_report(state)
+    if report is None:
         return {}
 
-    from nexus_agent.report.build import ReportClaimInput, render_report, render_report_html
-    from nexus_agent.shared.config import settings
-    from nexus_agent.xai.claims_evidence import fetch_evidence_bundle
+    from nexus_agent.report.build import render_report_html
 
-    report_claims = [ReportClaimInput(**c) for c in claims_raw]
-
-    evidence_by_claim_id: dict[str, dict] = {}
-    for claim in report_claims:
-        try:
-            bundle = fetch_evidence_bundle(settings.postgres_dsn, state["run_id"], claim.claim_id)
-        except Exception:
-            logger.warning("could not fetch evidence bundle for claim %s", claim.claim_id, exc_info=True)
-            bundle = None
-        if bundle is not None:
-            evidence_by_claim_id[claim.claim_id] = {
-                "heatmap_uri": bundle.heatmap_uri,
-                "shap_top_genes": bundle.shap_top_genes,
-                "citations": bundle.citations,
-                "no_literature_retrieved": bundle.no_literature_retrieved,
-            }
-
-    report = render_report(state["run_id"], state["task_id"], report_claims, evidence_by_claim_id)
     return {
         "report_html": render_report_html(
             report, narrative_html=_narrative_html(report), findings_html=_findings_html(state)
@@ -128,34 +140,46 @@ def _report_node(state: RunState) -> dict:
     }
 
 
-def _findings_html(state: RunState) -> str:
-    """The finding-based report body (`report/findings.py`) from the latest
-    payload of each claim producer and Critic's plausibility review, with
-    Spatial's map inlined. Best effort: on failure the report keeps its
-    per-claim entries and the failure is logged."""
+def findings_context_for(state: RunState) -> dict:
+    """`report/findings.py::findings_context` over the latest payload of each
+    claim producer and Critic's plausibility review."""
+    from nexus_agent.report.findings import findings_context
+
+    def _payload(agent):
+        message = latest_message_from(state, agent)
+        return message.payload if message is not None else None
+
+    return findings_context(
+        analyst_payload=_payload(AgentName.ANALYST),
+        spatial_payload=_payload(AgentName.SPATIAL),
+        biology_payload=_payload(AgentName.BIOLOGY),
+        critic_payload=_payload(AgentName.CRITIC),
+    )
+
+
+def spatial_map_png(ctx: dict) -> bytes | None:
+    """Spatial's map from object storage, or None (logged) if unavailable."""
+    map_uri = ctx["spatial"].get("map_uri")
+    if not map_uri:
+        return None
     try:
-        from nexus_agent.report.findings import findings_context, render_findings_html
+        from nexus_agent.data.object_store import get_bytes
 
-        def _payload(agent):
-            message = latest_message_from(state, agent)
-            return message.payload if message is not None else None
+        return get_bytes(map_uri)
+    except Exception:
+        logger.warning("could not fetch the spatial map %s", map_uri, exc_info=True)
+        return None
 
-        ctx = findings_context(
-            analyst_payload=_payload(AgentName.ANALYST),
-            spatial_payload=_payload(AgentName.SPATIAL),
-            biology_payload=_payload(AgentName.BIOLOGY),
-            critic_payload=_payload(AgentName.CRITIC),
-        )
-        map_png = None
-        map_uri = ctx["spatial"].get("map_uri")
-        if map_uri:
-            try:
-                from nexus_agent.data.object_store import get_bytes
 
-                map_png = get_bytes(map_uri)
-            except Exception:
-                logger.warning("could not fetch the spatial map %s", map_uri, exc_info=True)
-        return render_findings_html(ctx, map_png=map_png)
+def _findings_html(state: RunState) -> str:
+    """The finding-based report body (`report/findings.py`) with Spatial's
+    map inlined. Best effort: on failure the report keeps its per-claim
+    entries and the failure is logged."""
+    try:
+        from nexus_agent.report.findings import render_findings_html
+
+        ctx = findings_context_for(state)
+        return render_findings_html(ctx, map_png=spatial_map_png(ctx))
     except Exception:
         logger.warning("could not build report findings for run %s", state.get("run_id"), exc_info=True)
         return ""
