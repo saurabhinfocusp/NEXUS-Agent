@@ -728,6 +728,31 @@ Still open from it:
       (gene stability) sits near 1.0 there, so it doesn't rank them.
 - [ ] Not yet run on an external agent benchmark (SpatialBench).
 
+**Bruker CosMx SMI** (`data/cosmx.py`; `fetch_platform_datasets.py`
+fetches the 6K lymph node with Bruker's cell types, the 6K frontal cortex,
+and the whole-transcriptome + 64-plex protein breast sample from Bruker's
+public bucket; `examples_out/comparison_cosmx*.json`). AtoMx flat files
+are also accepted as an upload, loose or zipped.
+
+- [x] Control probes (negative, system control, false code) are dropped
+      from the matrix and kept as per-cell QC counts; pixels converted to
+      microns from the FOV file; FOVs stored as `fov_id` so the spatial
+      graph isn't cut at tile borders.
+- [x] Cell typing on the lymph node (2,000 cells x 3 seeds): NEXUS 0.58
+      of all cells named correctly (precision 0.84 at coverage 0.70),
+      agent-style baseline 0.62, per-cell argmax 0.34. APC,
+      interferon-stimulated, epithelial and "nonspecific" cells are not
+      scored.
+- [x] Enrichment false positives on random panel lists: 0-4% (genome
+      background 2-16%).
+- [x] End to end, 3,000 cells each: 3/3 `pass`, QC passing 99-100%.
+- [ ] Niches can't be scored: the only labels are cell types (ARI 0.09
+      against them; Louvain on expression 0.27), and 2,000 cells sampled
+      from a 1.85M-cell section are too sparse for a spatial graph.
+- [ ] The protein panel is stored (`obsm["protein"]`) but no agent
+      analyses it, and the morphology stains (`obsm["morphology_stains"]`)
+      aren't used by Vision; there is no CosMx image.
+
 **Every open 10x chemistry with an image** (`fetch_platform_datasets.py`
 now also fetches Xenium Prime 5K skin/lymph node/mouse brain, Visium v1
 fresh-frozen and FFPE, CytAssist FFPE/fresh-frozen and Visium HD at 16 um

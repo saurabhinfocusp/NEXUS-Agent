@@ -11,9 +11,11 @@ the pipeline already knows how to store and consume.
 Expression files aren't always native AnnData, and aren't always a single
 file: `read_expression_upload` accepts either one file -- `.h5ad`,
 `.loom`, a 10x Genomics `.h5` feature-barcode matrix, or a zipped/tarred
-10x Genomics mtx bundle -- or several loose files selected together in
-the browser (`matrix.mtx`/`barcodes.tsv`/`features.tsv`, each optionally
-`.gz`, with no archive step required). Either way it converts to the same
+10x Genomics mtx bundle or CosMx export -- or several loose files selected
+together in the browser (`matrix.mtx`/`barcodes.tsv`/`features.tsv`, or a
+Bruker CosMx export's `*_exprMat_file.csv` + `*_metadata_file.csv` [+
+`*_fov_positions_file.csv`], each optionally `.gz`, with no archive step
+required; see `data/cosmx.py`). Either way it converts to the same
 `AnnData` shape, so nothing downstream of this module has to know which
 format or file count a given upload started as.
 
@@ -59,6 +61,8 @@ import numpy as np
 import scanpy as sc
 import skimage.io
 
+from nexus_agent.data.cosmx import find_cosmx_files, is_cosmx_name, read_cosmx
+
 
 def _maybe_gunzip(filename: str, data: bytes) -> tuple[str, bytes]:
     """If `filename` ends in a plain `.gz` -- not `.tar.gz`/`.tgz`, which
@@ -100,15 +104,16 @@ def read_expression_upload(files: list[tuple[str, bytes]]) -> ad.AnnData:
     """Decode one or more uploaded expression files into an `AnnData`.
 
     A single file is dispatched on its extension (`.h5ad`, `.loom`, a 10x
-    `.h5` matrix, or a `.zip`/`.tar.gz` mtx bundle). Multiple files are
-    assumed to be a 10x mtx bundle's components selected loose in the
-    browser (no archive step) -- each is written into one directory under
-    its own basename and handed to `scanpy.read_10x_mtx` exactly like the
-    single-archive path, just skipping extraction.
+    `.h5` matrix, or a `.zip`/`.tar.gz` mtx bundle or CosMx export).
+    Multiple files are a CosMx export's flat files when their names say so,
+    else a 10x mtx bundle's components selected loose in the browser (no
+    archive step) -- each is written into one directory under its own
+    basename and read exactly like the single-archive path, just skipping
+    extraction.
     """
     if not files:
         raise ValueError("no expression file provided")
-    if len(files) == 1:
+    if len(files) == 1 and not is_cosmx_name(files[0][0]):
         filename, data = files[0]
         return _read_single_expression_file(filename, data)
     return _read_10x_mtx_components(files)
@@ -116,6 +121,11 @@ def read_expression_upload(files: list[tuple[str, bytes]]) -> ad.AnnData:
 
 def _read_single_expression_file(filename: str, data: bytes) -> ad.AnnData:
     name = filename.lower()
+    if name.endswith((".csv", ".csv.gz")):
+        raise ValueError(
+            f"{filename!r}: a CSV is read only as part of a Bruker CosMx export -- select its "
+            "*_exprMat_file.csv and *_metadata_file.csv (and *_fov_positions_file.csv) together"
+        )
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_dir_path = Path(tmp_dir)
 
@@ -161,8 +171,9 @@ def _read_single_expression_file(filename: str, data: bytes) -> ad.AnnData:
         raise ValueError(
             f"unsupported expression file type: {filename!r} -- expected .h5ad, "
             ".loom, a 10x Genomics .h5 feature-barcode matrix, a .zip/.tar.gz of a "
-            "10x Genomics mtx bundle, matrix.mtx + barcodes.tsv + features.tsv "
-            "selected together, or any of those gzipped"
+            "10x Genomics mtx bundle or CosMx export, matrix.mtx + barcodes.tsv + "
+            "features.tsv or a CosMx export's flat files selected together, or any "
+            "of those gzipped"
         )
 
 
@@ -223,6 +234,11 @@ def _read_extracted_expression(root: Path) -> ad.AnnData:
     containing one `.h5ad`) -- so this falls back to whichever of those it
     can find, in that preference order.
     """
+    files = sorted(p for p in root.rglob("*") if p.is_file())
+    cosmx = find_cosmx_files(files)
+    if cosmx is not None:
+        return read_cosmx(cosmx["expr"], cosmx["metadata"], cosmx["fov"])
+
     for candidate in sorted(root.rglob("matrix.mtx*")):
         adata = sc.read_10x_mtx(candidate.parent)
         adata.var_names_make_unique()
@@ -235,6 +251,7 @@ def _read_extracted_expression(root: Path) -> ad.AnnData:
 
     raise ValueError(
         "no recognizable expression file found among the uploaded file(s) -- expected "
-        "a 10x Genomics mtx bundle (matrix.mtx + barcodes.tsv + features.tsv), or a "
+        "a 10x Genomics mtx bundle (matrix.mtx + barcodes.tsv + features.tsv), a CosMx "
+        "export (*_exprMat_file.csv + *_metadata_file.csv), or a "
         "single .h5ad, .loom, or 10x Genomics .h5 feature-barcode matrix"
     )

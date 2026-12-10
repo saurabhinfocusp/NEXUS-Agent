@@ -117,7 +117,7 @@ const pollHandles = new Map();
 const PICKERS = {
   expression: {
     multiple: true,
-    extensions: [".h5ad", ".loom", ".h5", ".zip", ".tar", ".tar.gz", ".tgz", ".mtx", ".tsv"],
+    extensions: [".h5ad", ".loom", ".h5", ".zip", ".tar", ".tar.gz", ".tgz", ".mtx", ".tsv", ".csv"],
   },
   image: { multiple: false, extensions: [".png", ".jpg", ".jpeg", ".tif", ".tiff"] },
   reference: { multiple: false, extensions: [".h5ad", ".loom"] },
@@ -160,8 +160,21 @@ function fileProblems(kind, files) {
   if (kind === "expression" && problems.length === 0) {
     const names = files.map((f) => f.name.toLowerCase());
     const has = (re) => names.some((n) => re.test(n));
+    const cosmxParts = names.some((n) => /\.csv(\.gz)?$/.test(n));
     const looseParts = names.some((n) => /\.(mtx|tsv)(\.gz)?$/.test(n));
-    if (files.length > 1 || looseParts) {
+    if (cosmxParts) {
+      // A Bruker CosMx export: its flat files, selected together.
+      const missing = [];
+      if (!has(/_exprmat_file\.csv(\.gz)?$/)) missing.push("*_exprMat_file.csv");
+      if (!has(/_metadata_file\.csv(\.gz)?$/)) missing.push("*_metadata_file.csv");
+      const strays = files.filter((f) => !/_(exprmat|metadata|fov_positions)_file\.csv(\.gz)?$/.test(f.name.toLowerCase()));
+      if (missing.length) {
+        problems.push(`A CosMx export needs its flat files selected together (missing ${missing.join(", ")}).`);
+      }
+      if (strays.length) {
+        problems.push(`A CosMx export is read from its *_exprMat_file, *_metadata_file and *_fov_positions_file CSVs; remove ${strays.map((f) => f.name).join(", ")}.`);
+      }
+    } else if (files.length > 1 || looseParts) {
       const missing = [];
       if (!has(/matrix\.mtx(\.gz)?$/)) missing.push("matrix.mtx");
       if (!has(/barcodes\.tsv(\.gz)?$/)) missing.push("barcodes.tsv");
@@ -227,8 +240,14 @@ function onSelectionChanged(kind) {
   renderFileList(kind);
   if (kind === "expression" && !sampleIdEdited && selectedFiles.expression.length) {
     const first = selectedFiles.expression[0].name;
-    // A loose mtx bundle's file names say nothing about the sample.
-    if (selectedFiles.expression.length === 1) {
+    // A loose mtx bundle's file names say nothing about the sample; a
+    // CosMx export's share a sample prefix.
+    const cosmx = selectedFiles.expression
+      .map((f) => f.name.match(/^(.+?)_(exprMat|metadata|fov_positions)_file\.csv(\.gz)?$/i))
+      .find(Boolean);
+    if (cosmx) {
+      document.getElementById("sample_id").value = cosmx[1];
+    } else if (selectedFiles.expression.length === 1) {
       document.getElementById("sample_id").value = first
         .replace(/\.gz$/i, "").replace(/\.(h5ad|loom|h5|zip|tar|tgz)$/i, "").replace(/\.tar$/i, "")
         .replace(/_(filtered|raw)_feature_bc_matrix$/i, "") || "sample-1";

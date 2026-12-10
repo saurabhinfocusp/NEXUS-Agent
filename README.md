@@ -268,7 +268,12 @@ The expression file isn't limited to `.h5ad`: `.loom`, a 10x Genomics
 `matrix.mtx` + `barcodes.tsv` + `features.tsv` (each optionally `.gz`)
 selected together in the browser with no zipping step (the file picker's
 multi-select) are all accepted and converted to the same `AnnData` shape
-(`webapp/uploads.py::read_expression_upload`). Either the image or a
+(`webapp/uploads.py::read_expression_upload`). A Bruker CosMx SMI export
+is read from its AtoMx flat files (`*_exprMat_file.csv`,
+`*_metadata_file.csv`, `*_fov_positions_file.csv`, gzipped or not),
+selected together or zipped (`data/cosmx.py::read_cosmx`): control probes
+are dropped from the matrix and kept as per-cell QC counts, and pixel
+coordinates are converted to microns. Either the image or a
 single expression file can also be plain-gzipped on its own (e.g.
 `image.tiff.gz`, `expression.h5ad.gz`) -- it's decompressed automatically
 before the usual extension-based dispatch. Seurat/SingleCellExperiment

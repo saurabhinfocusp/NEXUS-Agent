@@ -47,8 +47,8 @@ uvicorn nexus_agent.review.api:app --reload
 # labels, beside the previous method (no infra or network needed)
 python scripts/run_benchmark.py --output examples_out/benchmark.json
 
-# Download 8 more public datasets (Allen MERFISH, Xenium, Visium, Targeted
-# Visium; no account needed) into data/anndata/, then compare the system
+# Download more public datasets (Allen MERFISH, Xenium, Visium, Targeted
+# Visium, CosMx; no account needed) into data/anndata/, then compare the system
 # against baselines on all of them (A-C need no infra; --end-to-end needs
 # docker compose and takes ~5 min per dataset)
 python scripts/fetch_platform_datasets.py
@@ -304,9 +304,14 @@ importable — that module can legitimately not exist yet.
 bytes]]`, not just an `.h5ad` — a single file dispatches on extension
 (`.h5ad`, `.loom`, a 10x `.h5` matrix, or a `.zip`/`.tar`/`.tar.gz`/`.tgz`
 archive, itself falling back from "is it a 10x mtx bundle" to "does it
-just wrap one recognizable file"), while 2+ files are assumed to be a 10x
-mtx bundle's loose components (`matrix.mtx`/`barcodes.tsv`/
-`features.tsv`, each optionally `.gz`). Any single file can also be
+just wrap one recognizable file"), while 2+ files are a Bruker CosMx export's
+flat files when named `*_exprMat_file.csv`/`*_metadata_file.csv`/
+`*_fov_positions_file.csv` (`data/cosmx.py`), else a 10x mtx bundle's
+loose components (`matrix.mtx`/`barcodes.tsv`/`features.tsv`, each
+optionally `.gz`). `webapp/inputs.py` reads a CosMx upload from its
+staged paths instead (the exprMat is several GB), so the original names
+are passed alongside. CosMx FOV numbers go to `obs["fov_id"]`, not `fov`:
+`fov` is a section key, and FOVs are tiles of one section. Any single file can also be
 plain-gzipped (`_maybe_gunzip`, applied before the rest of the dispatch).
 `.rds` and `.cloupe` are deliberately rejected with a specific message
 pointing at a real conversion path rather than attempted — see that
