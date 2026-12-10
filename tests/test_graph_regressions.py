@@ -198,13 +198,16 @@ def test_critic_pass_on_biology_still_stores_evidence_for_analyst_and_spatial(mo
 
     monkeypatch.setattr("nexus_agent.data.object_store.get_anndata", _fail_to_load)
     monkeypatch.setattr("nexus_agent.learning.celltyping.latest_promoted_checkpoint_bytes", lambda dsn: None)
+    queries = []
+
+    def _retrieve(dsn, query, embedder):
+        queries.append(query)
+        return SimpleNamespace(citations=[], no_supporting_literature_retrieved=True)
+
+    monkeypatch.setattr("nexus_agent.xai.literature_rag.retrieve_citations", _retrieve)
     monkeypatch.setattr(
-        "nexus_agent.xai.literature_rag.retrieve_citations",
-        lambda dsn, query, embedder: SimpleNamespace(citations=[], no_supporting_literature_retrieved=True),
-    )
-    monkeypatch.setattr(
-        "nexus_agent.xai.claims_evidence.store_evidence_bundle",
-        lambda dsn, run_id, task_id, bundle, heatmap_array=None: stored.append(bundle),
+        "nexus_agent.xai.claims_evidence.store_evidence_bundles",
+        lambda dsn, run_id, task_id, bundles: stored.extend(bundles),
     )
     state = _state(
         _full_history(),
@@ -224,6 +227,8 @@ def test_critic_pass_on_biology_still_stores_evidence_for_analyst_and_spatial(mo
     report_ids = {c["claim_id"] for c in collect_report_claims(state)}
     assert report_ids == {b.claim_id for b in stored}
     assert all(b.artifacts_present == ["citation"] for b in stored)
+    # Literature is looked up once per distinct subject, not once per claim.
+    assert len(queries) == len(set(queries))
 
 
 # ---------------------------------------------------------------------------

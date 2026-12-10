@@ -94,12 +94,14 @@ def test_matching_vision_and_expression_counts_still_fuse(monkeypatch):
         "nexus_agent.data.object_store.get_anndata", lambda uri: _adata(4, with_spatial=False)
     )
 
-    claims, confidence, reasoning, provenance_records = _ingest_and_fuse(
+    claims, confidence, reasoning, provenance_records, fusion = _ingest_and_fuse(
         state, "s3://fake-bucket/expr.h5ad", vision_ran=True
     )
 
     assert len(claims) == 4
-    assert all(not claim.provisional for claim in claims)
+    # the default base is untrained, so the fused claims stay provisional
+    assert fusion["trained"] is False
+    assert all(claim.provisional for claim in claims)
     assert len(provenance_records) == 4
 
 
@@ -157,19 +159,22 @@ def _run_fused(monkeypatch, *, checkpoint_bytes=None):
     monkeypatch.setattr(
         "nexus_agent.learning.celltyping.latest_promoted_checkpoint_bytes", lambda dsn: checkpoint_bytes
     )
-    claims, confidence, reasoning, provenance = _ingest_and_fuse(state, "s3://fake/expr.h5ad", vision_ran=True)
-    return claims, confidence, reasoning, provenance, population
+    claims, confidence, reasoning, provenance, fusion = _ingest_and_fuse(state, "s3://fake/expr.h5ad", vision_ran=True)
+    return claims, confidence, reasoning, provenance, population, fusion
 
 
 def test_fused_claims_carry_a_spatial_domain_and_a_measured_confidence(monkeypatch):
-    claims, confidence, reasoning, _provenance, population = _run_fused(monkeypatch)
+    claims, confidence, reasoning, _provenance, population, fusion = _run_fused(monkeypatch)
 
     domains = [c.spatial_domain for c in claims]
     assert all(d is not None for d in domains)
     # each population lands in one domain, and the two differ
     assert len(set(domains[:10])) == 1 and len(set(domains[10:])) == 1 and domains[0] != domains[-1]
     assert all(c.cell_type is None for c in claims)  # no promoted checkpoint -> no call
-    assert all(not c.provisional for c in claims)
+    # the default base is untrained: fusion is experimental, claims provisional
+    assert fusion["trained"] is False
+    assert all(c.provisional for c in claims)
+    assert any("experimental" in line for line in reasoning)
 
     per_claim = [c.confidence for c in claims]
     assert len(set(per_claim)) > 1  # measured per cell, not one constant
@@ -181,7 +186,7 @@ def test_fused_claims_carry_a_spatial_domain_and_a_measured_confidence(monkeypat
 def test_provenance_records_the_fusion_base_each_embedding_came_from(monkeypatch):
     from nexus_agent.analyst.pretrain import FIXED_SEED_BASE_ID, fusion_space_id
 
-    _claims, _confidence, _reasoning, provenance, _population = _run_fused(monkeypatch)
+    _claims, _confidence, _reasoning, provenance, _population, _fusion = _run_fused(monkeypatch)
 
     assert len(provenance) == 20
     expected = fusion_space_id(FIXED_SEED_BASE_ID, "test-stub")  # the fixture's embedding_model_version
@@ -241,11 +246,14 @@ def test_configured_pretrained_base_is_used_with_its_own_projector(monkeypatch):
     monkeypatch.setattr("nexus_agent.data.object_store.get_bytes", lambda uri: save_fusion_base(base))
     analyst._load_pretrained_base.cache_clear()
     try:
-        claims, _confidence, reasoning, provenance, _population = _run_fused(monkeypatch)
+        claims, _confidence, reasoning, provenance, _population, fusion = _run_fused(monkeypatch)
     finally:
         analyst._load_pretrained_base.cache_clear()
 
     assert len(claims) == 20
+    # a trained base is a real fusion: its claims are final, not provisional
+    assert fusion["trained"] is True
+    assert all(not c.provisional for c in claims)
     assert all(
         p["source_expression_profile"]["fusion_space_id"] == f"{base.base_id}|test-stub" for p in provenance
     )

@@ -15,7 +15,9 @@ import pytest
 from nexus_agent.xai.claims_evidence import (
     ClaimEvidenceBundle,
     fetch_evidence_bundle,
+    fetch_evidence_bundles,
     store_evidence_bundle,
+    store_evidence_bundles,
 )
 from nexus_agent.shared.config import settings
 
@@ -69,3 +71,32 @@ def test_store_and_fetch_evidence_bundle_round_trips():
 
 def test_fetch_evidence_bundle_returns_none_when_missing():
     assert fetch_evidence_bundle(settings.postgres_dsn, uuid.uuid4(), "no-such-claim") is None
+
+
+def test_batch_store_and_fetch_return_the_latest_bundle_per_claim():
+    run_id, task_id = uuid.uuid4(), uuid.uuid4()
+
+    def _bundle(claim_id, confidence):
+        return ClaimEvidenceBundle(
+            claim_id=claim_id,
+            claim_type="cell_type_call",
+            no_literature_retrieved=True,
+            confidence=confidence,
+            artifacts_expected=["citation"],
+            artifacts_present=["citation"],
+            component_version="test",
+        )
+
+    try:
+        store_evidence_bundles(settings.postgres_dsn, run_id, task_id, [_bundle(f"c{i}", 0.5) for i in range(500)])
+        store_evidence_bundles(settings.postgres_dsn, run_id, task_id, [_bundle("c7", 0.9)])  # a later row wins
+
+        fetched = fetch_evidence_bundles(settings.postgres_dsn, run_id, ["c0", "c7", "c499", "missing"])
+
+        assert set(fetched) == {"c0", "c7", "c499"}
+        assert fetched["c7"].confidence == 0.9
+        assert fetched["c0"].confidence == 0.5
+        assert fetch_evidence_bundles(settings.postgres_dsn, run_id, []) == {}
+    finally:
+        with psycopg.connect(settings.postgres_dsn, autocommit=True) as conn:
+            conn.execute("DELETE FROM xai_evidence WHERE run_id = %s", (run_id,))

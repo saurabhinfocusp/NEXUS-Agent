@@ -165,15 +165,25 @@ def _subsampled_from(adata) -> int | None:
         return None
 
 
-def _cell_types_by_cell(state: RunState) -> dict[str, str]:
-    """Analyst's cell-type call per cell id (expression-only annotation or a
-    promoted classifier), for domain composition."""
+MINOR_TYPES = "Other (minor types)"
+
+
+def _cell_types_by_cell(state: RunState) -> dict[str, dict[str, float]]:
+    """Analyst's cell-type make-up per cell id, for domain composition: a
+    deconvolved spot's proportions, or `{type: 1.0}` for a cell called by
+    annotation, label transfer or a promoted classifier."""
     from nexus_agent.agents.common import latest_message_from
 
     message = latest_message_from(state, AgentName.ANALYST)
     if message is None:
         return {}
-    return {c["cell_id"]: c["cell_type"] for c in message.payload.get("claims", []) if c.get("cell_type")}
+    out = {}
+    for c in message.payload.get("claims", []):
+        if c.get("composition"):
+            out[c["cell_id"]] = c["composition"]
+        elif c.get("cell_type"):
+            out[c["cell_id"]] = {c["cell_type"]: 1.0}
+    return out
 
 
 def _render_maps(adata, labels: np.ndarray, genes: list[str], section: str | None) -> bytes:
@@ -236,7 +246,7 @@ def _domain_summaries(
     zscore: np.ndarray | None,
     markers: dict[str, list[dict]],
     annotation: dict[str, dict],
-    cell_types: dict[str, str],
+    cell_types: dict[str, dict[str, float]],
 ) -> list[dict]:
     categories = [f"niche_{d}" for d in sorted(set(labels.tolist()))]
     summaries = []
@@ -246,10 +256,21 @@ def _domain_summaries(
         composition: dict[str, float] = {}
         if cell_types:
             # Unnamed cells count too: a niche of 10% oligodendrocytes and
-            # 90% unassigned is not "100% oligodendrocyte".
-            called = [cell_types.get(str(c)) or "Unassigned" for c in adata.obs_names[in_domain]]
-            counts = pd.Series(called).value_counts(normalize=True)
-            composition = {str(k): float(v) for k, v in counts.head(5).items()}
+            # 90% unassigned is not "100% oligodendrocyte". A deconvolved
+            # spot adds its proportions; the share of the types too small
+            # to list in its claim (< 5% each) is "Other (minor types)".
+            totals: dict[str, float] = {}
+            members = adata.obs_names[in_domain]
+            for cell in members:
+                makeup = cell_types.get(str(cell)) or {}
+                for t, share in makeup.items():
+                    totals[t] = totals.get(t, 0.0) + share
+                rest = 1.0 - sum(makeup.values())
+                if rest > 1e-9:
+                    key = MINOR_TYPES if makeup else "Unassigned"
+                    totals[key] = totals.get(key, 0.0) + rest
+            shares = pd.Series(totals, dtype=float) / max(len(members), 1)
+            composition = {str(k): float(v) for k, v in shares.sort_values(ascending=False).head(5).items()}
         neighbours = []
         if zscore is not None:
             neighbours = [

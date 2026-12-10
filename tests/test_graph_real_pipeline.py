@@ -4,7 +4,8 @@ CellPose/VGG16 weights (network on first run, cached after).
 Confirms Phase 3's stated exit criterion end to end: raw image + expression
 data in (via image_uri/expression_uri) -> fused 128-dim per-cell
 representation out, with provenance intact and single-modality claims
-still correctly flagged provisional.
+still correctly flagged provisional. Fused claims from the default
+(untrained) fusion base are provisional too.
 """
 
 import uuid
@@ -95,7 +96,10 @@ def test_real_image_and_expression_fuse_end_to_end_with_provenance():
 
     claims = [AnalystClaim.model_validate(c) for c in analyst_message.payload["claims"]]
     assert claims
-    assert all(not claim.provisional for claim in claims)  # both modalities present -> not provisional (Art. V §1)
+    # both modalities present, but the default fusion base is untrained, so the
+    # fused claims stay provisional until a trained base is configured (Art. V §1)
+    assert analyst_message.payload["fusion"]["trained"] is False
+    assert all(claim.provisional for claim in claims)
 
     assert result["verdict"] in (Verdict.PASS, Verdict.VETO, Verdict.ESCALATE)
 

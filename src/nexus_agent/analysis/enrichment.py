@@ -9,9 +9,17 @@ input. The correct background is the genes that were *measured*.
 
 So libraries are fetched once (`gseapy.get_library`, cached per process)
 and tested locally: a one-sided hypergeometric test of the query genes
-against each gene set, both restricted to the measured genes, with
-Benjamini-Hochberg FDR across all terms tested. Only terms with
-`FDR < ENRICHMENT_MAX_FDR` are reported.
+against each gene set, both restricted to the measured genes that the
+library annotates at all, with Benjamini-Hochberg FDR across all terms
+tested. Only terms with `FDR < ENRICHMENT_MAX_FDR` are reported.
+
+Why "that the library annotates": marker lists are biased towards
+well-studied genes, so against every measured gene (most of which no
+pathway contains) almost any list looks enriched. Measured on random panel
+gene lists (`benchmark/comparison.py`, experiment C), 16-45% of them came
+back with a significant KEGG term against all measured genes, and 0-1%
+against the annotated measured genes (expected: <= 5%). This is the
+GOseq/g:Profiler "annotated domain" convention.
 
 Library gene sets are upper-case human-style symbols (Enrichr serves its
 mouse libraries the same way); matching is case-insensitive
@@ -82,8 +90,9 @@ def over_representation(
     (in the sample's own spelling), sorted by p. Caller filters on FDR."""
     from scipy.stats import hypergeom
 
+    annotated = {g for genes in gene_sets.values() for g in genes}
     spelling = {symbol_key(g): str(g) for g in background}
-    universe = set(spelling)
+    universe = set(spelling) & annotated
     hits = {symbol_key(g) for g in query} & universe
     n_universe, n_query = len(universe), len(hits)
     if n_query == 0:

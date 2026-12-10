@@ -43,7 +43,7 @@ def test_benjamini_hochberg_matches_reference_values():
     np.testing.assert_allclose(benjamini_hochberg(p), [0.02, 0.04, 0.04, 0.02])
 
 
-def test_over_representation_uses_the_measured_genes_as_background():
+def test_over_representation_uses_the_measured_annotated_genes_as_background():
     background = [f"G{i}" for i in range(50)]
     gene_sets = {
         # 3 of its 103 genes were measured: only those 3 count.
@@ -55,10 +55,28 @@ def test_over_representation_uses_the_measured_genes_as_background():
     top = rows[0]
     assert top["term"] == "Mostly unmeasured"
     assert top["set_size"] == 3
-    assert top["background_size"] == 50
+    # Measured AND in some gene set: G0-G2 and G30-G39. G3 (unannotated)
+    # leaves the query as well.
+    assert top["background_size"] == 13
+    assert top["query_size"] == 3
     assert top["overlap"] == ["G0", "G1", "G2"]  # sample spelling, case-insensitive match
     assert top["fdr"] < 0.05
     assert all(r["term"] != "Unrelated" for r in rows)  # zero overlap is never reported
+
+
+def test_over_representation_is_calibrated_on_random_gene_lists():
+    """Random lists carry no biology: <= 5% may come back significant,
+    including when most measured genes are in no gene set at all (the case
+    that made a whole-measured-gene background report ~30% here)."""
+    rng = np.random.default_rng(0)
+    annotated = [f"A{i}" for i in range(300)]
+    background = annotated + [f"U{i}" for i in range(1200)]
+    gene_sets = {f"T{t}": tuple(rng.choice(annotated, size=25, replace=False)) for t in range(80)}
+    hits = sum(
+        any(r["fdr"] < 0.05 for r in over_representation(list(rng.choice(annotated, 20, replace=False)), background, gene_sets))
+        for _ in range(100)
+    )
+    assert hits <= 5
 
 
 # ---------------------------------------------------------------------------
@@ -195,6 +213,17 @@ def test_tissue_limits_the_candidate_types():
     assert expected_types(None) is None
 
 
+def test_kidney_has_its_own_epithelia_not_liver_or_skin_types():
+    # Kidney tubule spots used to be called Hepatocyte (APOA1/SERPINA1/TF
+    # are also tubular) because kidney had only the generic epithelial set.
+    kidney = expected_types("kidney")
+    assert {"Proximal tubule", "Loop of Henle", "Collecting duct principal", "Podocyte"} <= kidney
+    assert "Hepatocyte" not in kidney and "Basal keratinocyte" not in kidney
+    assert "Hepatocyte" not in expected_types("lung")
+    assert "Basal keratinocyte" in expected_types("skin")
+    assert "Basal keratinocyte" not in expected_types("intestine")
+
+
 def test_annotate_cells_names_clusters_and_keeps_unnamed_ones_unassessed():
     from nexus_agent.analysis.annotation import UNASSESSED_CONFIDENCE, annotate_cells
 
@@ -285,6 +314,23 @@ def test_plausibility_flags_condition_terms_implausible_types_and_weak_niches():
     limits = " ".join(result["limitations"])
     for expected in ("No image", "Mouse sample", "Targeted panel of 161", "random 2000 of 70000"):
         assert expected in limits
+
+
+def test_untrained_fusion_is_reported_as_experimental_and_a_trained_one_is_not():
+    from nexus_agent.analysis.plausibility import review
+
+    def limits(trained):
+        result = review(
+            analyst_payload={"claims": [], "fusion": {"base_id": "b", "space_id": "b|v", "trained": trained}},
+            spatial_payload=None,
+            biology_payload=None,
+            tissue="brain",
+            image_used=True,
+        )
+        return " ".join(result["limitations"])
+
+    assert "fusion is experimental" in limits(False)
+    assert "experimental" not in limits(True)
 
 
 # ---------------------------------------------------------------------------

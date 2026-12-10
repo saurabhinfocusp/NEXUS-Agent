@@ -565,6 +565,12 @@ live API.**
       between samples without it. **No pretrained base ships and none has
       been trained on real data** -- the default is still the fixed-seed
       untrained base until `FUSION_CHECKPOINT_URI` is set.
+- [x] **Untrained fusion is labelled experimental.** With the fixed-seed
+      base, fused claims are `provisional` (Art. V §1: random weights are not
+      a fusion), Analyst's payload carries `fusion.trained = false`, and the
+      report lists it as a limitation. A trained base at
+      `FUSION_CHECKPOINT_URI` lifts all three. Pretraining one on real
+      tissue waits on spot-level Vision (see the open items below).
 - [x] **Fusion-base id.** Provenance rows and cell-type checkpoints record
       the base their embeddings came from. Analyst and Critic's SHAP ignore
       a promoted checkpoint trained on another base, and the fine-tune cycle
@@ -647,16 +653,112 @@ behaviour.
 
 Still open from this work:
 
-- [ ] Domain-count selection by silhouette favours few niches (MERFISH: 2);
-      niche ARI against published Visium regions is 0.20-0.30. A
-      graph-based clusterer (Leiden needs `leidenalg`, not installed) or a
-      resolution sweep scored by stability is the next step.
+- [x] Domain-count selection by silhouette favoured few niches (MERFISH:
+      2); replaced by Louvain on the same features (see below).
 - [ ] Annotation coverage is low on Slide-seqV2 (18%) and on tissues the
       marker list lacks (seqFISH embryo). Reference-based label transfer is
       the real fix; the marker list is a starting point.
 - [ ] Cross-species matching is by symbol case, not an ortholog table.
 - [ ] Critic's plausibility review is advisory; nothing here is calibrated
       against expert judgement yet.
+
+### Multi-platform comparison and fixes from it (2026-12-03)
+
+`benchmark/comparison.py` + `scripts/run_comparison.py`, on the five
+Squidpy sets plus eight fetched by `scripts/fetch_platform_datasets.py`
+(Allen MERFISH, three Xenium panels, Visium lymph node/breast, and a
+Targeted Visium breast panel with its whole-transcriptome parent -- the
+same spots). Experiments: niches vs published labels against baselines
+over 3 seeds (A), cell typing (B), enrichment false positives on random
+gene lists (C), the full graph end to end (D), targeted vs parent (E).
+Fixes it led to:
+
+- [x] **Enrichment universe** (`analysis/enrichment.py`, Biology): the
+      background is the measured genes *that the library annotates*.
+      Against all measured genes, 16-45% of random panel gene lists came
+      back with a significant KEGG term; now 0-4% on all 13 datasets
+      (genome background: up to 100%). g:Profiler uses
+      `domain_scope="custom_annotated"` and only GO:BP/KEGG/Reactome/
+      WikiPathways (its defaults returned TF motifs and tissue-atlas terms).
+- [x] **QC gate** (`agents/qc.py`): scores the share of cells passing
+      per-cell filters (>= 10 counts, log counts within 5 MADs of the
+      median, <= 20% mitochondrial) instead of `1 - mean_mt/20`, which
+      rejected the 10x mouse-brain Visium sample (mean 16% mito). All 13
+      samples now pass (84-100% of cells); a count-degraded copy fails.
+- [x] **Spatial domains** (`analysis/spatial_domains.py`): Louvain on the
+      BANKSY features instead of KMeans with silhouette-chosen k (the
+      silhouette picked 2 domains on both MERFISH brain sets).
+
+Still open from it:
+
+- [x] **Cell-typing coverage** (`analysis/annotation.py`,
+      `cell_markers.json`): fuller canonical marker lists (types scored on
+      a panel need >= 2 measured markers; Moffitt MERFISH scored 4 of 19),
+      `Type|subprogram` entries (cerebellar granule, Purkinje) so a
+      heterogeneous type isn't averaged into a weak score, brain-plausible
+      immune types only (a brain panel's "mast cell markers" were KIT/HDC,
+      both neuronal), and a score floor of 0.2 SD with margin 0.1 instead
+      of 0.5/0.2. Share of all scorable cells named correctly, 2,000 cells,
+      2 seeds: MERFISH 57% -> 75%, Allen MERFISH 48% -> 93%, Slide-seqV2
+      9% -> 31%.
+- [x] **Calibrated cell-type confidence** (`annotation.py::
+      neighbourhood_agreement`, `scripts/plot_calibration.py`): a claim's
+      confidence was its cluster's bootstrap share, ~1.0 for any cluster of
+      a few hundred cells -- on Slide-seqV2 claims at 0.99 were right 46%
+      of the time (ECE 0.39). It is now the share of the cell's 15
+      expression neighbours whose own top-scoring type is the one called:
+      ECE 0.11 / 0.19 / 0.06 on MERFISH / Allen MERFISH / Slide-seqV2
+      (before 0.12 / 0.02 / 0.39), erring low where it misses, and keeping
+      only high-confidence claims now raises accuracy (Slide-seqV2: 51% of
+      all claims right, ~90% of the top 15%).
+- [ ] Allen MERFISH is now underconfident (claims at ~0.3 are right ~85%
+      of the time). Calibration is measured on three labelled sets only,
+      and for cell types only; niche and pathway confidences have no
+      ground truth here yet.
+- [ ] Cell typing still trails a naive baseline on two of three sets:
+      Louvain clusters named by top-marker overlap (what a code-writing
+      agent typically writes), with the same marker list, get 89% / 79% /
+      46% (NEXUS 75% / 93% / 31%). On Slide-seqV2 both are ~50% precise:
+      its beads mix cells. Reference-based label transfer is the real fix.
+- [ ] Targeted vs parent Visium agree on niches (ARI 0.96 on the same
+      spots) but not on cell types: the annotation named 23% vs 4% of
+      spots and no spot both ways alike.
+- [ ] Whole-transcriptome samples report hundreds of terms per niche, led
+      by ribosome/translation housekeeping sets, and Biology's confidence
+      (gene stability) sits near 1.0 there, so it doesn't rank them.
+- [ ] Not yet run on an external agent benchmark (SpatialBench).
+
+**Every open 10x chemistry with an image** (`fetch_platform_datasets.py`
+now also fetches Xenium Prime 5K skin/lymph node/mouse brain, Visium v1
+fresh-frozen and FFPE, CytAssist FFPE/fresh-frozen and Visium HD at 16 um
+bins, with each sample's H&E; `examples_out/comparison_10x*.json`). These
+have no published labels, so only C, D and F apply:
+
+- [x] Enrichment false positives on random panel lists: 0-2% on all 12
+      (genome background: 0-16%).
+- [x] End to end, 3,000 cells/spots each: 12/12 `pass`, QC passing
+      97-100% of cells; Analyst confidence 0.47-0.75, Spatial 0.45-0.78.
+- [x] Image QC: 17 10x H&E images load and all pass except Visium lymph
+      node (`flag`: its hires image is visibly soft). Visium HD's images
+      are in the run-level `_spatial.tar.gz`, not the binned archive; the
+      fetcher now takes them from there.
+- [x] **Kidney was annotated as liver.** `cell_markers.json` had no
+      kidney types and "kidney" used the generic epithelial set, so tubule
+      spots scored highest on `Hepatocyte` (APOA1/SERPINA1/TF are also
+      tubular) and passed Critic's tissue check. Kidney now has its own
+      compartment (proximal tubule, loop of Henle, distal tubule,
+      collecting duct principal and intercalated cells, podocyte);
+      Hepatocyte is liver/tumor only and Basal keratinocyte skin/breast/
+      lung/tumor only. Both mouse kidney samples now map cortex (proximal/
+      distal tubule), outer medulla (loop of Henle), inner medulla
+      (collecting duct) and hilar fat as expected; spots named 35% -> 63%
+      (fresh frozen) and 10% -> 74% (FFPE). There are no published labels
+      to score accuracy against.
+- [ ] Spot-based samples name only 35-78% of spots, and many niches are
+      flagged as mixtures: one 55 um spot holds several cells, so a
+      single per-spot type is the wrong model there (deconvolution is).
+- [ ] Pathway lists on whole-transcriptome samples are still 260-920
+      terms per run, and 6-45 of them are disease/drug-named (flagged).
 
 ### CI
 

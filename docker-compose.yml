@@ -5,6 +5,9 @@ services:
     # index -- see db/schema.sql's `CREATE EXTENSION IF NOT EXISTS vector`).
     image: pgvector/pgvector:pg16
     restart: unless-stopped
+    # Docker's default 64 MB /dev/shm is too small for large-run queries
+    # (Postgres allocates parallel-query shared memory there).
+    shm_size: 1g
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-nexus_agent}
       POSTGRES_USER: ${POSTGRES_USER:-nexus}

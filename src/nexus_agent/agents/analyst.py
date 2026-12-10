@@ -76,6 +76,15 @@ class ActiveFusion:
     base_id: str
     space_id: str
 
+    @property
+    def trained(self) -> bool:
+        """False for the fixed-seed base: its weights were never trained, so
+        what it outputs is a random projection of the two modalities, not a
+        learned fusion of them."""
+        from nexus_agent.analyst.pretrain import FIXED_SEED_BASE_ID
+
+        return self.base_id != FIXED_SEED_BASE_ID
+
 
 def active_fusion_base(morphology_model_version: str) -> ActiveFusion:
     """The fusion base this deployment runs, for embeddings from the Vision
@@ -124,6 +133,10 @@ class AnalystClaim(BaseModel):
     # reported beside the claim, not part of `confidence`. None unless
     # Vision used OmiCLIP.
     modality_agreement: float | None = Field(default=None, ge=0.0, le=1.0)
+    # Spot-based data with a reference (analysis/reference.py::deconvolve):
+    # the types making up >= 5% of the spot, largest first. `cell_type` is
+    # then the spot's dominant type, not the identity of one cell.
+    composition: dict[str, float] | None = None
 
 
 def _stub_claim(*, provisional: bool) -> AnalystClaim:
@@ -143,18 +156,105 @@ def _last_vision_message(state: RunState) -> MessageEnvelope:
     raise LookupError("expected a Vision message in history but found none")
 
 
+def _type_summary(cell_types, confidences, proportions=None, types=None) -> list[dict]:
+    """Per called type: how many cells/spots carry it, their mean claim
+    confidence and, for deconvolution, its mean proportion across spots."""
+    summary = []
+    called = np.array([t or "" for t in cell_types])
+    names = types if types is not None else sorted({t for t in called if t})
+    for k, t in enumerate(names):
+        mask = called == t
+        entry = {
+            "cell_type": t,
+            "n_cells": int(mask.sum()),
+            "confidence": float(np.mean(confidences[mask])) if mask.any() else None,
+        }
+        if proportions is not None:
+            entry["mean_proportion"] = float(np.nanmean(proportions[:, k]))
+        summary.append(entry)
+    key = (lambda e: -e["mean_proportion"]) if proportions is not None else (lambda e: -e["n_cells"])
+    return sorted(summary, key=key)
+
+
+def _annotate_with_reference(adata, reference_uri: str, label_key: str, spot_based: bool):
+    """Reference-based typing (`analysis/reference.py`): deconvolution for
+    spot data, label transfer otherwise. Returns `(claims, reasoning,
+    annotation fields)`; raises on an unusable reference."""
+    from nexus_agent.analysis.reference import deconvolve, top_composition, transfer_labels
+    from nexus_agent.data.object_store import get_anndata
+
+    reference = get_anndata(reference_uri)
+    info = {"uri": reference_uri, "label_key": label_key, "n_cells": int(reference.n_obs)}
+    if spot_based:
+        result = deconvolve(adata, reference, label_key)
+        claims = [
+            AnalystClaim(
+                cell_id=str(name),
+                cell_type=dominant,
+                confidence=float(conf),
+                provisional=True,
+                composition=top_composition(row, result.types) or None,
+            )
+            for name, dominant, conf, row in zip(adata.obs_names, result.dominant, result.confidences, result.proportions)
+        ]
+        info.update(
+            n_types=len(result.types),
+            informative_genes=len(result.genes),
+            dropped_types=result.dropped_types,
+        )
+        fields = {
+            "method": "reference deconvolution",
+            "types": _type_summary(result.dominant, result.confidences, result.proportions, result.types),
+        }
+    else:
+        result = transfer_labels(adata, reference, label_key)
+        claims = [
+            AnalystClaim(cell_id=str(name), cell_type=cell_type, confidence=float(conf), provisional=True)
+            for name, cell_type, conf in zip(adata.obs_names, result.cell_types, result.confidences)
+        ]
+        info.update(
+            n_types=len(result.types),
+            shared_genes=len(result.shared_genes),
+            temperature=result.temperature,
+            holdout_accuracy=result.holdout_accuracy,
+            dropped_types=result.dropped_types,
+            named_fraction=float(np.mean([t is not None for t in result.cell_types])) if claims else None,
+        )
+        fields = {"method": "reference label transfer", "types": _type_summary(result.cell_types, result.confidences)}
+    return claims, result.reasoning, {**fields, "reference": info}
+
+
 def _annotate_expression_only(state: RunState, adata, expression_uri: str):
-    """Expression-only cell typing from canonical markers
+    """Expression-only cell typing: from a labelled reference when the goal
+    gives one (`_annotate_with_reference`), else from canonical markers
     (`analysis/annotation.py::annotate_cells`). Single-modality, so every
-    claim is provisional (Art. V §1). A cell whose cluster could not be
-    named keeps `cell_type=None` at the unassessed confidence. Returns
-    `(claims, confidence, reasoning, annotation payload)`."""
+    claim is provisional (Art. V §1). A cell left unnamed keeps
+    `cell_type=None` at the unassessed confidence. Returns `(claims,
+    confidence, reasoning, annotation payload)`."""
     from nexus_agent.analysis.annotation import annotate_cells
+    from nexus_agent.analysis.reference import UNASSESSED_CONFIDENCE, is_spot_based
     from nexus_agent.analysis.species import resolve_species
-    from nexus_agent.shared.schemas import goal_context
+    from nexus_agent.shared.schemas import goal_context, goal_reference
 
     tissue, species_override = goal_context(state)
+    reference_uri, label_key, resolution = goal_reference(state)
+    spot_based = resolution == "spot" if resolution else is_spot_based(adata)
     reasoning = [f"ingested expression-only data ({expression_uri}); no Vision evidence -> provisional (Art. V §1)"]
+    base = {
+        "tissue": tissue,
+        "species": resolve_species(adata.var_names, species_override),
+        "resolution": "spot" if spot_based else "cell",
+    }
+    if reference_uri:
+        try:
+            claims, reference_reasoning, fields = _annotate_with_reference(adata, reference_uri, label_key, spot_based)
+            reasoning.extend(reference_reasoning)
+            confidence = float(np.mean([c.confidence for c in claims])) if claims else UNASSESSED_CONFIDENCE
+            return claims, confidence, reasoning, {**base, **fields, "clusters": []}
+        except Exception as exc:  # noqa: BLE001 -- an unusable reference falls back to markers, said in the report
+            logger.warning("reference-based annotation with %s failed", reference_uri, exc_info=True)
+            reasoning.append(f"reference-based annotation failed ({exc}); fell back to canonical markers")
+            base["reference_error"] = str(exc)
     try:
         cell_types, confidences, clusters, annotation_reasoning = annotate_cells(adata, tissue)
         reasoning.extend(annotation_reasoning)
@@ -167,12 +267,7 @@ def _annotate_expression_only(state: RunState, adata, expression_uri: str):
         AnalystClaim(cell_id=str(name), cell_type=cell_type, confidence=float(conf), provisional=True)
         for name, cell_type, conf in zip(adata.obs_names, cell_types, confidences)
     ]
-    annotation = {
-        "method": "marker over-representation on expression clusters",
-        "tissue": tissue,
-        "species": resolve_species(adata.var_names, species_override),
-        "clusters": clusters,
-    }
+    annotation = {**base, "method": "marker over-representation on expression clusters", "clusters": clusters}
     return claims, float(np.mean(confidences)), reasoning, annotation
 
 
@@ -185,7 +280,7 @@ def _ingest_and_fuse(state: RunState, expression_uri: str, vision_ran: bool):
 
     if not vision_ran:
         claims, confidence, reasoning, _annotation = _annotate_expression_only(state, adata, expression_uri)
-        return claims, confidence, reasoning, []
+        return claims, confidence, reasoning, [], None
 
     vision_cells = _last_vision_message(state).payload["cells"]  # list[dict], VisionCellRecord.model_dump()
 
@@ -235,6 +330,7 @@ def _ingest_and_fuse(state: RunState, expression_uri: str, vision_ran: bool):
         )
     else:
         base_reasoning.append("untrained fixed-seed weights: the fused representation carries no learned biology")
+    fusion_status = {"base_id": active.base_id, "space_id": fusion_space_id, "trained": active.trained}
     fused_records = fuse(vision_cells, adata, model=fusion_model, expression_features=expression_features)
 
     # Phase 5 (Art. XII §6): predict cell_type from the latest *promoted*
@@ -249,8 +345,18 @@ def _ingest_and_fuse(state: RunState, expression_uri: str, vision_ran: bool):
     )
     from nexus_agent.shared.config import settings as _settings
 
+    # Art. V §1 makes a claim final only once both modalities are *fused*.
+    # The fixed-seed base mixes them through random weights, which is not a
+    # fusion anyone has validated, so its claims stay provisional and the
+    # fused path is reported as experimental until a trained base is set.
+    provisional = not active.trained
     reasoning = [
-        f"fused {len(fused_records)} cell(s) from Vision + expression data ({expression_uri}) (Art. V §1: not provisional)",
+        f"fused {len(fused_records)} cell(s) from Vision + expression data ({expression_uri})"
+        + (
+            " with an untrained fusion base: experimental, so every claim is provisional (Art. V §1)"
+            if provisional
+            else " (Art. V §1: not provisional)"
+        ),
         *base_reasoning,
     ]
 
@@ -283,7 +389,7 @@ def _ingest_and_fuse(state: RunState, expression_uri: str, vision_ran: bool):
             cell_type=cell_type,
             spatial_domain=domain,
             confidence=float(min(d_conf, type_conf) if type_conf is not None else d_conf),
-            provisional=False,
+            provisional=provisional,
             modality_agreement=None if agreement is None or np.isnan(agreement[i]) else float(agreement[i]),
         )
         for i, (r, domain, d_conf, (cell_type, type_conf)) in enumerate(
@@ -306,7 +412,7 @@ def _ingest_and_fuse(state: RunState, expression_uri: str, vision_ran: bool):
         }
         for r in fused_records
     ]
-    return claims, confidence, reasoning, provenance_records
+    return claims, confidence, reasoning, provenance_records, fusion_status
 
 
 def _modality_agreement(vision_cells: list[dict], adata, morphology_version: str, reasoning: list[str]):
@@ -366,6 +472,7 @@ def analyst_node(state: RunState) -> dict:
     expression_uri = state.get("expression_uri")
 
     annotation = None
+    fusion_status = None
     if expression_uri and not vision_ran:
         from nexus_agent.analyst.ingestion import normalize
         from nexus_agent.data.object_store import get_anndata
@@ -375,7 +482,9 @@ def analyst_node(state: RunState) -> dict:
         claims, confidence, reasoning, annotation = _annotate_expression_only(state, adata, expression_uri)
         provenance_records = []
     elif expression_uri:
-        claims, confidence, reasoning, provenance_records = _ingest_and_fuse(state, expression_uri, vision_ran)
+        claims, confidence, reasoning, provenance_records, fusion_status = _ingest_and_fuse(
+            state, expression_uri, vision_ran
+        )
     else:
         claims = [_stub_claim(provisional=not vision_ran)]
         confidence, reasoning = resolve_stub_confidence(state, AgentName.ANALYST, default=0.5, retry_confidence=0.6)
@@ -391,6 +500,8 @@ def analyst_node(state: RunState) -> dict:
     }
     if annotation is not None:
         payload["annotation"] = annotation
+    if fusion_status is not None:
+        payload["fusion"] = fusion_status
 
     envelope = build_envelope(
         state,

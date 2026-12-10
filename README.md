@@ -321,6 +321,34 @@ result = graph.invoke(initial_state, config={"configurable": {"thread_id": str(r
 print(result["verdict"])  # Verdict.PASS, .VETO, or .ESCALATE
 for message in result["history"]:
     print(f"{message.from_agent} -> {message.to_agent} (confidence={message.confidence}): {message.payload}")
+
+# Save the report locally: report.md (readable in any Markdown preview),
+# map.png, the per-cell/marker/pathway/interaction tables and evidence.csv
+# as CSVs, and report.html.
+from nexus_agent.report.export import save_report
+
+save_report(result, "examples_out/reports/sample-1")
+```
+
+To type cells against a labelled reference instead of the built-in marker
+list, upload one (single-cell or single-cell-resolution spatial `AnnData`
+with a cell-type column) and name it in the goal. Analyst transfers labels
+when one row of the sample is a cell (Xenium, MERFISH) and deconvolves
+spot proportions when it is a spot or bin (Visium, Visium HD); see
+`analysis/reference.py`. Set `resolution="cell"` or `"spot"` to override
+the detection.
+
+```python
+from nexus_agent.data.object_store import put_anndata
+
+reference_uri = put_anndata("references/mouse_brain.h5ad", reference_adata)
+goal = AnalyticalGoal(
+    sample_id="sample-1",
+    modalities=["expression"],
+    tissue="brain",
+    reference_uri=reference_uri,
+    reference_label_key="cell_type",  # the reference's obs column
+)
 ```
 
 Every agent's contract is real (schema-validated `MessageEnvelope`s, a

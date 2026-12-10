@@ -137,6 +137,38 @@ def test_real_expression_qc_flags_high_mitochondrial_fraction(monkeypatch):
     assert result["qc_verdict"] == "fail"
 
 
+def _counts_adata(counts_per_cell, mt_share=0.0, n_genes=50):
+    rng = np.random.default_rng(0)
+    var_names = ["MT-CO1"] + [f"GENE{i}" for i in range(n_genes - 1)]
+    rows = []
+    for total in counts_per_cell:
+        mt = int(round(total * mt_share))
+        rest = rng.multinomial(total - mt, np.full(n_genes - 1, 1 / (n_genes - 1)))
+        rows.append([mt, *rest])
+    return AnnData(X=np.asarray(rows, dtype=np.float32), var=pd.DataFrame(index=var_names))
+
+
+def test_expression_qc_passes_low_count_imaging_panels_and_brain_like_mito():
+    from nexus_agent.agents.qc import expression_qc_metrics
+
+    # Imaging-panel cells: ~50-150 transcripts each. The old fixed 200-count
+    # minimum halved the score of every such sample.
+    metrics, passing = expression_qc_metrics(_counts_adata(np.random.default_rng(1).integers(50, 150, 200)))
+    assert passing.mean() > 0.95
+    # 15% mitochondrial in every spot (ordinary for brain Visium): passes.
+    _m, passing = expression_qc_metrics(_counts_adata([5000] * 100, mt_share=0.15))
+    assert passing.all()
+
+
+def test_expression_qc_fails_cells_far_below_the_sample_and_under_the_floor():
+    from nexus_agent.agents.qc import expression_qc_metrics
+
+    counts = [2000] * 90 + [20] * 5 + [5] * 5  # 20: > 5 MADs below; 5: under the floor
+    metrics, passing = expression_qc_metrics(_counts_adata(counts))
+    assert passing[:90].all() and not passing[90:].any()
+    assert metrics["cells_passing_fraction"] == 0.9
+
+
 def test_real_image_qc_computes_focus_and_coverage_metrics(monkeypatch):
     blank_image = np.zeros((32, 32), dtype=np.uint8)  # no focus, no tissue
     monkeypatch.setattr("nexus_agent.data.object_store.get_array", lambda uri: blank_image)
@@ -149,3 +181,17 @@ def test_real_image_qc_computes_focus_and_coverage_metrics(monkeypatch):
     assert report.image_focus_score is not None
     assert report.image_tissue_coverage_fraction is not None
     assert result["qc_verdict"] == "fail"  # a blank image has zero focus signal
+
+
+def test_image_coverage_counts_dark_tissue_on_a_bright_brightfield_slide():
+    from nexus_agent.agents.qc import image_qc_metrics
+
+    slide = np.full((100, 100, 3), 0.95)  # bright glass
+    slide[30:70, 30:70] = 0.4  # H&E tissue: darker, 16% of the image
+    metrics, _ = image_qc_metrics(slide)
+    assert abs(metrics["image_tissue_coverage_fraction"] - 0.16) < 0.01
+
+    fluorescence = np.zeros((100, 100))
+    fluorescence[30:70, 30:70] = 1.0  # bright nuclei on a dark field
+    metrics, _ = image_qc_metrics(fluorescence)
+    assert abs(metrics["image_tissue_coverage_fraction"] - 0.16) < 0.01

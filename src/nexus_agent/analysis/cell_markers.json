@@ -1,51 +1,425 @@
 {
-  "_about": "Canonical marker genes (human-style symbols) per cell type, grouped by compartment. Curated from widely used markers (PanglaoDB, CellMarker 2.0, and the source papers of the bundled Squidpy datasets). Deliberately short lists of well-established genes: annotation scores each type as the mean z-scored expression of its measured markers (analysis/annotation.py), so a long list of weak markers would dilute the score. Mouse matching is by symbol case (analysis/species.py).",
+  "_about": "Canonical marker genes (human-style symbols) per cell type, grouped by compartment. Curated from widely used markers (PanglaoDB, CellMarker 2.0, and the source papers of the bundled Squidpy datasets). Lists of well-established genes (5-15 per type, so a targeted panel measures enough of them): annotation scores each type as the mean z-scored expression of its measured markers (analysis/annotation.py), so a long list of weak markers would dilute the score. Mouse matching is by symbol case (analysis/species.py). A type may have subprograms, keyed 'Type|subprogram' (e.g. cerebellar granule neurons, whose markers are not the cortical excitatory ones): each is scored on its own markers and reported as the type.",
   "compartments": {
     "brain": {
-      "Excitatory neuron": ["SLC17A7", "SLC17A6", "NEUROD6", "SATB2", "TBR1", "NRGN"],
-      "Inhibitory neuron": ["GAD1", "GAD2", "SLC32A1", "SST", "PVALB", "VIP", "LHX6", "DLX1"],
-      "Astrocyte": ["AQP4", "GFAP", "ALDH1L1", "SLC1A3", "SLC1A2", "GJA1", "AGT", "SLC39A12"],
-      "Oligodendrocyte": ["MBP", "MOG", "PLP1", "MOBP", "MAG", "CNP", "OPALIN", "ERMN"],
-      "Oligodendrocyte precursor": ["PDGFRA", "CSPG4", "GPR17", "VCAN", "OLIG1", "OLIG2"],
-      "Microglia": ["CX3CR1", "P2RY12", "TMEM119", "AIF1", "HEXB", "SALL1", "CSF1R", "SELPLG"],
-      "Ependymal": ["FOXJ1", "CCDC153", "RARRES2", "DYNLRB2", "TMEM212"],
-      "Choroid plexus": ["TTR", "KL", "FOLR1", "CLIC6", "KCNJ13"]
+      "Excitatory neuron": [
+        "SLC17A7",
+        "SLC17A6",
+        "NEUROD6",
+        "SATB2",
+        "TBR1",
+        "NRGN",
+        "NEUROD2",
+        "CAMK2A",
+        "SLC17A8"
+      ],
+      "Inhibitory neuron": [
+        "GAD1",
+        "GAD2",
+        "SLC32A1",
+        "SST",
+        "PVALB",
+        "VIP",
+        "LHX6",
+        "DLX1",
+        "DLX2",
+        "DLX5",
+        "DLX6",
+        "LAMP5",
+        "NPY"
+      ],
+      "Astrocyte": [
+        "AQP4",
+        "GFAP",
+        "ALDH1L1",
+        "SLC1A3",
+        "SLC1A2",
+        "GJA1",
+        "AGT",
+        "SLC39A12",
+        "SOX9",
+        "MLC1",
+        "NTSR2",
+        "FGFR3"
+      ],
+      "Oligodendrocyte": [
+        "MBP",
+        "MOG",
+        "PLP1",
+        "MOBP",
+        "MAG",
+        "CNP",
+        "OPALIN",
+        "ERMN",
+        "ST18",
+        "ENPP6"
+      ],
+      "Oligodendrocyte precursor": [
+        "PDGFRA",
+        "CSPG4",
+        "GPR17",
+        "VCAN",
+        "OLIG1",
+        "OLIG2",
+        "PCDH15",
+        "LHFPL3",
+        "PTPRZ1",
+        "TNR",
+        "MEGF11",
+        "C1QL1",
+        "MATN4"
+      ],
+      "Microglia": [
+        "CX3CR1",
+        "P2RY12",
+        "TMEM119",
+        "AIF1",
+        "HEXB",
+        "SALL1",
+        "CSF1R",
+        "SELPLG",
+        "TREM2",
+        "TYROBP",
+        "LY86",
+        "GPR34",
+        "SIGLECH",
+        "CTSS",
+        "C1QA",
+        "C1QC",
+        "LAPTM5",
+        "CD53",
+        "MPEG1",
+        "OLFML3",
+        "FCRLS"
+      ],
+      "Ependymal": [
+        "FOXJ1",
+        "CCDC153",
+        "RARRES2",
+        "DYNLRB2",
+        "TMEM212",
+        "PIFO",
+        "SPAG17",
+        "AK7",
+        "CFAP43"
+      ],
+      "Choroid plexus": [
+        "TTR",
+        "KL",
+        "FOLR1",
+        "CLIC6",
+        "KCNJ13",
+        "PRLR",
+        "SLC4A5",
+        "OTX2"
+      ],
+      "Excitatory neuron|cerebellar granule": [
+        "GABRA6",
+        "CBLN3",
+        "NEUROD1",
+        "PAX6",
+        "ZIC1"
+      ],
+      "Inhibitory neuron|Purkinje": [
+        "PCP2",
+        "CAR8",
+        "CALB1",
+        "PCP4"
+      ]
     },
     "vascular": {
-      "Endothelial": ["PECAM1", "CLDN5", "FLT1", "CDH5", "VWF", "KDR", "ESAM", "TEK"],
-      "Pericyte": ["PDGFRB", "RGS5", "KCNJ8", "ABCC9", "VTN", "NOTCH3"],
-      "Smooth muscle": ["ACTA2", "MYH11", "TAGLN", "CNN1", "DES", "MYL9"]
+      "Endothelial": [
+        "PECAM1",
+        "CLDN5",
+        "FLT1",
+        "CDH5",
+        "VWF",
+        "KDR",
+        "ESAM",
+        "TEK",
+        "EMCN",
+        "SLC2A1",
+        "ABCB1",
+        "PLVAP",
+        "CD34",
+        "ITM2A",
+        "SLCO1A4"
+      ],
+      "Pericyte": [
+        "PDGFRB",
+        "RGS5",
+        "KCNJ8",
+        "ABCC9",
+        "VTN",
+        "NOTCH3",
+        "HIGD1B",
+        "ATP13A5"
+      ],
+      "Smooth muscle": [
+        "ACTA2",
+        "MYH11",
+        "TAGLN",
+        "CNN1",
+        "DES",
+        "MYL9"
+      ]
     },
     "stromal": {
-      "Fibroblast": ["COL1A1", "COL1A2", "COL3A1", "DCN", "LUM", "PDGFRA", "FBLN1"],
-      "Adipocyte": ["ADIPOQ", "PLIN1", "LEP", "FABP4", "CIDEA"]
+      "Fibroblast": [
+        "COL1A1",
+        "COL1A2",
+        "COL3A1",
+        "DCN",
+        "LUM",
+        "PDGFRA",
+        "FBLN1"
+      ],
+      "Adipocyte": [
+        "ADIPOQ",
+        "PLIN1",
+        "LEP",
+        "FABP4",
+        "CIDEA"
+      ]
     },
     "epithelial": {
-      "Epithelial": ["EPCAM", "KRT8", "KRT18", "KRT19", "CDH1", "CLDN4", "CLDN7"],
-      "Basal keratinocyte": ["KRT5", "KRT14", "TP63", "KRT15"],
-      "Hepatocyte": ["ALB", "APOA1", "APOB", "SERPINA1", "TF", "CYP2E1"]
+      "Epithelial": [
+        "EPCAM",
+        "KRT8",
+        "KRT18",
+        "KRT19",
+        "CDH1",
+        "CLDN4",
+        "CLDN7"
+      ]
     },
     "immune": {
-      "T cell": ["CD3D", "CD3E", "CD3G", "CD2", "CD247", "LCK"],
-      "B cell": ["CD79A", "CD79B", "MS4A1", "CD19", "PAX5", "CD22"],
-      "NK cell": ["NKG7", "KLRD1", "NCR1", "PRF1", "GZMB"],
-      "Macrophage/monocyte": ["CD14", "CD68", "ITGAM", "FCGR1A", "MRC1", "C1QA", "C1QB"],
-      "Dendritic cell": ["FCER1A", "CD1C", "CLEC10A", "FLT3", "ITGAX", "CLEC9A"],
-      "Plasma cell": ["JCHAIN", "MZB1", "SDC1", "XBP1", "PRDM1"],
-      "Mast cell": ["TPSAB1", "CPA3", "KIT", "MS4A2", "HDC"],
-      "Neutrophil": ["S100A8", "S100A9", "CSF3R", "CXCR2", "FCGR3B"]
+      "T cell": [
+        "CD3D",
+        "CD3E",
+        "CD3G",
+        "CD2",
+        "CD247",
+        "LCK"
+      ],
+      "B cell": [
+        "CD79A",
+        "CD79B",
+        "MS4A1",
+        "CD19",
+        "PAX5",
+        "CD22"
+      ],
+      "NK cell": [
+        "NKG7",
+        "KLRD1",
+        "NCR1",
+        "PRF1",
+        "GZMB"
+      ],
+      "Macrophage/monocyte": [
+        "CD14",
+        "CD68",
+        "ITGAM",
+        "FCGR1A",
+        "MRC1",
+        "C1QA",
+        "C1QB"
+      ],
+      "Dendritic cell": [
+        "FCER1A",
+        "CD1C",
+        "CLEC10A",
+        "FLT3",
+        "ITGAX",
+        "CLEC9A"
+      ],
+      "Plasma cell": [
+        "JCHAIN",
+        "MZB1",
+        "SDC1",
+        "XBP1",
+        "PRDM1"
+      ],
+      "Mast cell": [
+        "TPSAB1",
+        "CPA3",
+        "KIT",
+        "MS4A2",
+        "HDC"
+      ],
+      "Neutrophil": [
+        "S100A8",
+        "S100A9",
+        "CSF3R",
+        "CXCR2",
+        "FCGR3B"
+      ]
+    },
+    "meningeal": {
+      "Fibroblast": [
+        "COL1A1",
+        "COL1A2",
+        "COL3A1",
+        "DCN",
+        "LUM",
+        "PDGFRA",
+        "FBLN1"
+      ]
+    },
+    "brain_immune": {
+      "T cell": [
+        "CD3D",
+        "CD3E",
+        "CD3G",
+        "CD2",
+        "CD247",
+        "LCK"
+      ],
+      "Macrophage/monocyte": [
+        "CD14",
+        "CD68",
+        "ITGAM",
+        "FCGR1A",
+        "MRC1",
+        "C1QA",
+        "C1QB"
+      ]
+    },
+    "hepatic": {
+      "Hepatocyte": [
+        "ALB",
+        "APOA1",
+        "APOB",
+        "SERPINA1",
+        "TF",
+        "CYP2E1"
+      ]
+    },
+    "squamous": {
+      "Basal keratinocyte": [
+        "KRT5",
+        "KRT14",
+        "TP63",
+        "KRT15"
+      ]
+    },
+    "kidney": {
+      "Proximal tubule": [
+        "LRP2",
+        "CUBN",
+        "SLC34A1",
+        "SLC5A2",
+        "SLC5A12",
+        "SLC22A6",
+        "SLC22A8",
+        "SLC13A3",
+        "SLC27A2",
+        "ALDOB"
+      ],
+      "Loop of Henle": [
+        "UMOD",
+        "SLC12A1",
+        "CLDN16",
+        "KCNJ1",
+        "CASR",
+        "PTGER3"
+      ],
+      "Distal tubule": [
+        "SLC12A3",
+        "PVALB",
+        "TRPM6",
+        "CALB1",
+        "SLC8A1"
+      ],
+      "Collecting duct principal": [
+        "AQP2",
+        "AQP3",
+        "SCNN1G",
+        "SCNN1B",
+        "FXYD4",
+        "HSD11B2"
+      ],
+      "Intercalated cell": [
+        "ATP6V1B1",
+        "ATP6V0D2",
+        "ATP6V1G3",
+        "SLC4A1",
+        "SLC26A4",
+        "FOXI1"
+      ],
+      "Podocyte": [
+        "NPHS1",
+        "NPHS2",
+        "PODXL",
+        "WT1",
+        "PTPRO",
+        "CLIC5"
+      ]
     }
   },
   "tissues": {
-    "brain": ["brain", "vascular", "immune"],
-    "blood": ["immune"],
-    "lymph node": ["immune", "vascular", "stromal"],
-    "liver": ["epithelial", "vascular", "stromal", "immune"],
-    "skin": ["epithelial", "vascular", "stromal", "immune"],
-    "breast": ["epithelial", "vascular", "stromal", "immune"],
-    "lung": ["epithelial", "vascular", "stromal", "immune"],
-    "intestine": ["epithelial", "vascular", "stromal", "immune"],
-    "kidney": ["epithelial", "vascular", "stromal", "immune"],
-    "tumor": ["epithelial", "vascular", "stromal", "immune"]
+    "brain": [
+      "brain",
+      "vascular",
+      "meningeal",
+      "brain_immune"
+    ],
+    "blood": [
+      "immune"
+    ],
+    "lymph node": [
+      "immune",
+      "vascular",
+      "stromal"
+    ],
+    "liver": [
+      "hepatic",
+      "epithelial",
+      "vascular",
+      "stromal",
+      "immune"
+    ],
+    "skin": [
+      "epithelial",
+      "squamous",
+      "vascular",
+      "stromal",
+      "immune"
+    ],
+    "breast": [
+      "epithelial",
+      "squamous",
+      "vascular",
+      "stromal",
+      "immune"
+    ],
+    "lung": [
+      "epithelial",
+      "squamous",
+      "vascular",
+      "stromal",
+      "immune"
+    ],
+    "intestine": [
+      "epithelial",
+      "vascular",
+      "stromal",
+      "immune"
+    ],
+    "kidney": [
+      "kidney",
+      "vascular",
+      "stromal",
+      "immune"
+    ],
+    "tumor": [
+      "epithelial",
+      "squamous",
+      "hepatic",
+      "vascular",
+      "stromal",
+      "immune"
+    ]
   }
 }
