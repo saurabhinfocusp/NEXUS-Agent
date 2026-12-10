@@ -15,6 +15,8 @@ from typing import Any
 
 import psycopg
 
+from nexus_agent.shared import db as _db
+
 
 def record_provenance(
     dsn: str,
@@ -34,7 +36,7 @@ def record_provenance(
     without a second object-store round trip. Nullable/optional -- only
     real (non-stub) fused claims populate it.
     """
-    with psycopg.connect(dsn, autocommit=True) as conn:
+    with _db.connect(dsn, autocommit=True) as conn:
         conn.execute(
             """
             INSERT INTO provenance_log
@@ -57,7 +59,7 @@ def record_provenance(
 
 
 def fetch_provenance(dsn: str, run_id: uuid.UUID) -> list[dict[str, Any]]:
-    with psycopg.connect(dsn, autocommit=True, row_factory=psycopg.rows.dict_row) as conn:
+    with _db.connect(dsn, autocommit=True, row_factory=psycopg.rows.dict_row) as conn:
         return conn.execute(
             "SELECT * FROM provenance_log WHERE run_id = %s ORDER BY id", (run_id,)
         ).fetchall()

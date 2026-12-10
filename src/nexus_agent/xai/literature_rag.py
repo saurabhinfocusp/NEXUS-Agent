@@ -25,6 +25,8 @@ from pathlib import Path
 
 import numpy as np
 import psycopg
+
+from nexus_agent.shared import db as _db
 from pgvector.psycopg import register_vector
 from pydantic import BaseModel
 
@@ -106,7 +108,7 @@ def ingest_corpus(dsn: str, embedder: LiteratureEmbeddingBackend, entries: list[
         entries = json.loads(_STARTER_CORPUS_PATH.read_text())
 
     count = 0
-    with psycopg.connect(dsn, autocommit=True) as conn:
+    with _db.connect(dsn, autocommit=True) as conn:
         register_vector(conn)
         for entry in entries:
             embedding = embedder.embed_text(entry["text"])
@@ -132,6 +134,28 @@ class RetrievalResult(BaseModel):
     no_supporting_literature_retrieved: bool
 
 
+LITERATURE_CATALOG_NAME = "nexus/literature_chunks"
+
+
+def passage_hash(text: str) -> str:
+    """A passage's identity in the catalogued corpus manifest."""
+    import hashlib
+
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def corpus_manifest(dsn: str) -> list[dict]:
+    """What `scripts/snapshot_reference_data.py` catalogues for the RAG
+    corpus: each passage's text hash, citation and embedding model, sorted
+    so identical corpora give identical snapshots."""
+    with _db.connect(dsn, autocommit=True) as conn:
+        rows = conn.execute("SELECT text, citation, embedding_model_version FROM literature_chunks").fetchall()
+    return sorted(
+        ({"sha256": passage_hash(t), "citation": c, "embedding_model_version": m} for t, c, m in rows),
+        key=lambda r: (r["sha256"], r["citation"]),
+    )
+
+
 def retrieve_citations(
     dsn: str,
     query_text: str,
@@ -149,7 +173,7 @@ def retrieve_citations(
     """
     query_embedding = embedder.embed_text(query_text)
 
-    with psycopg.connect(dsn, autocommit=True) as conn:
+    with _db.connect(dsn, autocommit=True) as conn:
         register_vector(conn)
         rows = conn.execute(
             """

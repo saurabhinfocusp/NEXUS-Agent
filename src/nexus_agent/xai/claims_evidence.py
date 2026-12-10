@@ -21,6 +21,8 @@ from typing import Any, Literal
 
 import numpy as np
 import psycopg
+
+from nexus_agent.shared import db as _db
 from pydantic import BaseModel, Field
 
 
@@ -119,7 +121,7 @@ def store_evidence_bundles(
     """
     if not bundles:
         return []
-    with psycopg.connect(dsn, autocommit=True) as conn:
+    with _db.connect(dsn, autocommit=True) as conn:
         with conn.cursor() as cur:
             cur.executemany(_INSERT, [_row(run_id, task_id, b) for b in bundles])
     return bundles
@@ -150,7 +152,7 @@ def fetch_evidence_bundles(dsn: str, run_id: uuid.UUID, claim_ids: list[str]) ->
     out: dict[str, ClaimEvidenceBundle] = {}
     # Chunked: one query over ~750k ids (a 372k-cell run) outgrew Postgres's
     # shared memory in the default 64 MB Docker /dev/shm.
-    with psycopg.connect(dsn, autocommit=True, row_factory=psycopg.rows.dict_row) as conn:
+    with _db.connect(dsn, autocommit=True, row_factory=psycopg.rows.dict_row) as conn:
         for start in range(0, len(ids), FETCH_BATCH_SIZE):
             rows = conn.execute(
                 """
@@ -170,7 +172,7 @@ def fetch_evidence_bundle(dsn: str, run_id: uuid.UUID, claim_id: str) -> ClaimEv
     -- so a claim's evidence can be verified independently, per Art. VI §3.
     Returns `None` if no matching row exists.
     """
-    with psycopg.connect(dsn, autocommit=True, row_factory=psycopg.rows.dict_row) as conn:
+    with _db.connect(dsn, autocommit=True, row_factory=psycopg.rows.dict_row) as conn:
         row: dict[str, Any] | None = conn.execute(
             """
             SELECT * FROM xai_evidence

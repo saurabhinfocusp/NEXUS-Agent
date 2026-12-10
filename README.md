@@ -230,17 +230,38 @@ instead of a plain browser tab:
   `Ctrl+Shift+P` → "Ports: Focus on Ports View"), click **Forward a
   Port**, enter `8420`, then click the 🌐 icon on that row to open it.
 
-A submitted run takes several minutes to reach `done` — real CellPose +
-OmiCLIP inference on CPU, not a hang — the page polls in the background so
-there's no need to keep it in the foreground. While a real run is in
+A run with an image takes several minutes to reach `done` — real CellPose +
+OmiCLIP inference on CPU, not a hang; an expression-only run of a few
+thousand cells takes seconds to a minute. The page polls in the background
+so there's no need to keep it in the foreground. While a real run is in
 progress, don't edit `.py` files under `--reload`: the reloader waits for
 the run to finish before restarting, and the server answers nothing
 (including that run's own status polling) until it does.
 
-The webapp needs an image *and* an expression file whose cells match 1:1
-(see [Example datasets](#example-datasets) for why). Public paired data
-such as a HEST-1k sample doesn't, so run real datasets with
+Only the expression data is required. Without an image the run is
+expression-only (no Vision, no fusion), which is what public datasets
+need. An image is used only when its segmented cells match the expression
+rows 1:1 (see [Example datasets](#example-datasets) for why); public paired
+data such as a HEST-1k sample doesn't, so run those with
 `scripts/run_example.py` instead.
+
+Large files are uploaded in 16 MB chunks, four at a time, each verified by
+its SHA-256 checksum. An interrupted upload resumes from the chunks still missing
+(submit the same files again, also after a reload), and a file the server
+already holds (a reference reused across runs) isn't sent again. An `.h5ad`
+is stored exactly as uploaded and inspected without loading its matrix.
+Partial uploads are kept in `UPLOAD_STAGING_DIR` for
+`UPLOAD_STAGING_MAX_AGE_HOURS`; with several webapp replicas, that
+directory must be shared. Over plain HTTP on an address other than
+localhost the browser has no WebCrypto, so the page falls back to a single
+request.
+
+An optional labelled reference (`.h5ad`/`.loom` with a cell-type column)
+types cells by label transfer, or deconvolves spot data into cell-type
+proportions, instead of using marker lists. Name its label column or leave
+it blank to detect it; the server checks the column and the shared genes
+before queueing, so a wrong reference fails at upload. A reference applies
+only to expression-only runs, and an upload with both is refused.
 
 The expression file isn't limited to `.h5ad`: `.loom`, a 10x Genomics
 `.h5` feature-barcode matrix, a zipped/tarred 10x mtx bundle, or

@@ -60,3 +60,18 @@ def test_attention_rollout_raises_on_the_real_fused_attention_checkpoint(dinov2_
 
     with pytest.raises(RuntimeError, match="attn_drop"):
         attention_rollout(dinov2_embedder, patch)
+
+
+def test_batched_grad_cam_matches_one_patch_at_a_time():
+    from nexus_agent.vision.embedding import Vgg16Embedder
+    from nexus_agent.xai.gradcam import grad_cam_plusplus_batch
+
+    embedder = Vgg16Embedder()
+    rng = np.random.default_rng(1)
+    patches = [rng.integers(0, 256, size=shape, dtype=np.uint8) for shape in ((64, 64, 3), (40, 72, 3), (90, 50, 3))]
+
+    batched = grad_cam_plusplus_batch(embedder, patches, batch_size=2)
+
+    assert [m.shape for m in batched] == [p.shape[:2] for p in patches]
+    for single, together in zip((grad_cam_plusplus(embedder, p) for p in patches), batched):
+        np.testing.assert_allclose(together, single, atol=1e-4)

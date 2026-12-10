@@ -93,6 +93,7 @@ CREATE TABLE IF NOT EXISTS message_log (
     to_agent    TEXT NOT NULL,
     verdict     TEXT,
     confidence  FLOAT NOT NULL,
+    duration_ms FLOAT,  -- measured step duration of the emitting node
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -136,7 +137,8 @@ CREATE TABLE IF NOT EXISTS pipeline_runs (
     run_id          UUID PRIMARY KEY,
     task_id         UUID NOT NULL,
     sample_id       TEXT NOT NULL,
-    image_uri       TEXT NOT NULL,
+    -- NULL for an expression-only run
+    image_uri       TEXT,
     expression_uri  TEXT NOT NULL,
     status          TEXT NOT NULL DEFAULT 'pending',
     verdict         TEXT,
@@ -144,5 +146,80 @@ CREATE TABLE IF NOT EXISTS pipeline_runs (
     report_html     TEXT,
     error           TEXT,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    completed_at    TIMESTAMPTZ
+    completed_at    TIMESTAMPTZ,
+    -- job queue (`nexus_agent/jobs/`): what a worker runs it with, who
+    -- submitted it, and liveness for stale-run recovery
+    params          JSONB,
+    submitted_by    TEXT,
+    attempts        INT NOT NULL DEFAULT 0,
+    worker_id       TEXT,
+    started_at      TIMESTAMPTZ,
+    heartbeat_at    TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_pipeline_runs_status_created ON pipeline_runs (status, created_at);
+
+-- Governance (Art. X §4-5, `nexus_agent/governance/`): the kill switch --
+-- one row per engaged scope ('global', 'agent:<name>', 'run:<uuid>') -- and
+-- the audit trail of engagements, releases, halts and policy violations.
+-- Everything added after the first release is also applied on first use by
+-- `shared/migrations.py::ensure_schema`, since this file only runs on a
+-- fresh Postgres volume -- keep the two in step.
+CREATE TABLE IF NOT EXISTS kill_switch (
+    scope       TEXT PRIMARY KEY,
+    reason      TEXT NOT NULL,
+    engaged_by  TEXT NOT NULL,
+    engaged_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS governance_audit (
+    id          BIGSERIAL PRIMARY KEY,
+    event       TEXT NOT NULL,
+    scope       TEXT,
+    run_id      UUID,
+    agent       TEXT,
+    actor       TEXT,
+    detail      TEXT NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_governance_audit_run_id ON governance_audit (run_id);
+
+-- IAM (`nexus_agent/iam/`): people who use the API, their roles and the
+-- SHA-256 of their bearer token (the token itself is never stored).
+CREATE TABLE IF NOT EXISTS principals (
+    id           BIGSERIAL PRIMARY KEY,
+    name         TEXT NOT NULL UNIQUE,
+    roles        TEXT[] NOT NULL,
+    token_hash   TEXT NOT NULL UNIQUE,
+    active       BOOLEAN NOT NULL DEFAULT true,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_used_at TIMESTAMPTZ,
+    expires_at   TIMESTAMPTZ  -- NULL only for tokens issued before expiry existed
+);
+
+-- Data catalog (`data/catalog.py`): versioned, checksummed snapshots of the
+-- reference data agents ground claims in, and which run used which.
+CREATE TABLE IF NOT EXISTS data_catalog (
+    id          BIGSERIAL PRIMARY KEY,
+    kind        TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    version     TEXT NOT NULL,
+    sha256      TEXT NOT NULL,
+    uri         TEXT NOT NULL,
+    source      TEXT NOT NULL,
+    n_records   INT,
+    created_by  TEXT,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (kind, name, sha256)
+);
+
+CREATE INDEX IF NOT EXISTS idx_data_catalog_lookup ON data_catalog (kind, name, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS run_data_usage (
+    run_id      UUID NOT NULL,
+    agent       TEXT,
+    catalog_id  BIGINT NOT NULL REFERENCES data_catalog (id),
+    used_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (run_id, catalog_id)
 );

@@ -62,13 +62,23 @@ def main() -> None:
     parser.add_argument("--max-cells", type=int, default=5000, help="query cells per label-transfer run")
     parser.add_argument("--scvi", action="store_true", help="also run scANVI and Stereoscope (scvi-tools)")
     parser.add_argument("--threads", type=int, default=16, help="torch CPU threads for the scvi baselines")
+    parser.add_argument("--scvi-accelerator", default="auto", choices=["auto", "cpu", "gpu"],
+                        help="where the scvi baselines train (auto: a GPU if one is visible)")
     parser.add_argument("--data-dir", type=Path, default=REPO_ROOT / "data" / "anndata")
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
     torch.set_num_threads(args.threads)
+    rb.SCVI_ACCELERATOR = args.scvi_accelerator
 
     results: dict = {"transfer_within": [], "transfer_across": [], "deconvolution": [], "visium": None,
-                     "settings": {"seeds": args.seeds, "max_cells": args.max_cells, "scvi": args.scvi}}
+                     "settings": {"seeds": args.seeds, "max_cells": args.max_cells, "scvi": args.scvi,
+                                 "scvi_accelerator": args.scvi_accelerator}}
+
+    def save() -> None:
+        # After every run, so a timeout keeps what finished.
+        if args.output:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(json.dumps(results, indent=1, default=float))
     available = lambda names: [n for n in names if (args.data_dir / f"{n}.h5ad").exists()]  # noqa: E731
 
     if "G" in args.experiments:
@@ -78,12 +88,14 @@ def main() -> None:
                 results["transfer_within"].append(
                     rb.transfer_within(name, args.data_dir, max_cells=args.max_cells, seed=seed, scvi=args.scvi)
                 )
+                save()
     if "X" in args.experiments and len(available(["merfish", "allen_merfish_brain"])) == 2:
         for seed in args.seeds:
             print(f"[X] label transfer Allen -> Moffitt, seed {seed}", flush=True)
             results["transfer_across"].append(
                 rb.transfer_across(args.data_dir, max_cells=args.max_cells, seed=seed, scvi=args.scvi)
             )
+            save()
     if "H" in args.experiments:
         for name in available(DECONVOLUTION_DATASETS):
             for shift in (False, True):
@@ -92,9 +104,11 @@ def main() -> None:
                     results["deconvolution"].append(
                         rb.deconvolution_pseudo_spots(name, args.data_dir, seed=seed, shift=shift, scvi=args.scvi)
                     )
+                    save()
     if "I" in args.experiments and len(available(["visium_hne_adata", "allen_merfish_brain"])) == 2:
         print("[I] deconvolution of real Visium", flush=True)
         results["visium"] = rb.deconvolution_visium(args.data_dir, scvi=args.scvi)
+        save()
 
     print("\n== G. label transfer within a dataset ==")
     _summarize(results["transfer_within"], ["correct_of_all", "coverage", "argmax_accuracy", "coarse_correct_of_all"])
@@ -114,9 +128,8 @@ def main() -> None:
             for cls, c in r["checks"].items():
                 print(f"      {cls:20s} expected {c['expected']:30s} observed {c['observed']}")
 
+    save()
     if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(results, indent=1, default=float))
         print(f"\nwrote {args.output}")
 
 

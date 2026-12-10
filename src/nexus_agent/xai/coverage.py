@@ -15,6 +15,8 @@ import uuid
 
 import psycopg
 
+from nexus_agent.shared import db as _db
+
 
 def explainability_coverage(dsn: str, run_id: uuid.UUID) -> float:
     """Fraction of `run_id`'s `xai_evidence` rows whose `artifacts_present`
@@ -26,7 +28,7 @@ def explainability_coverage(dsn: str, run_id: uuid.UUID) -> float:
     claim that coverage was actually measured; callers deciding whether an
     empty run is a meaningful "100%" should check row count separately.
     """
-    with psycopg.connect(dsn, autocommit=True, row_factory=psycopg.rows.dict_row) as conn:
+    with _db.connect(dsn, autocommit=True, row_factory=psycopg.rows.dict_row) as conn:
         rows = conn.execute(
             "SELECT artifacts_expected, artifacts_present FROM xai_evidence WHERE run_id = %s",
             (run_id,),

@@ -69,7 +69,11 @@ python scripts/plot_calibration.py --output examples_out/calibration.png
 python scripts/download_hest_sample.py TENX95
 ```
 
-There is no CLI and no lint/format tooling configured — the graph is
+There is no CLI (apart from operator commands: `python -m
+nexus_agent.governance` for the kill switch, `python -m nexus_agent.iam` for
+principals/tokens, `python -m nexus_agent.jobs.worker` for queue workers,
+`scripts/snapshot_reference_data.py` for the data catalog) and no
+lint/format tooling configured — the graph is
 invoked directly from Python (see README.md's "Running a task") or through
 the webapp's HTTP surface.
 
@@ -146,11 +150,12 @@ node or wrapper that touches Postgres/S3, follow this same gate.
 ### Agents communicate through graph state, not through the Redis bus
 
 `bus/client.py`'s `MessageBus` validates and publishes `MessageEnvelope`s
-to Redis Streams (Constitution Art. XII §4) and is fully implemented — but
-nothing in `graph/` or `agents/` actually calls it. Inter-agent messages
-flow as `MessageEnvelope` objects appended to `state["history"]` inside
-the LangGraph run; the Redis bus is a validated-envelope primitive that
-exists independently. Don't assume a message crossing agents implies a
+to Redis Streams (Constitution Art. XII §4), signed per agent when
+`BUS_SIGNING_SECRET` is set. Inter-agent messages flow as `MessageEnvelope`
+objects appended to `state["history"]` inside the LangGraph run; with
+`BUS_PUBLISH_ENABLED`, `graph/build.py::_publish_to_bus` also mirrors each
+real-path message onto `BUS_STREAM` as an outbound event feed -- the graph
+never reads it back. Don't assume a message crossing agents implies a
 Redis round-trip.
 
 Every agent module under `agents/` (`coordinator.py`, `qc.py`,
@@ -224,7 +229,8 @@ special-casing an agent, or the benchmark stops measuring what runs.
   plausibility checks. Benchmark: `scripts/run_reference_benchmark.py`.
 - `tests/conftest.py` makes OmniPath (ligand-receptor pairs) fail in every
   non-integration test; Enrichr libraries are mocked through
-  `analysis.enrichment.fetch_library`, which is `lru_cache`d per process.
+  `analysis.enrichment.fetch_library` (its live fetch,
+  `fetch_live_library`, is `lru_cache`d per process).
 
 ### Real vs. stub dual path
 
@@ -249,7 +255,11 @@ reviewer corrections, feeds `learning/lora_finetune.py`), `literature_chunks`
 independently of rendered report text), `message_log` (dashboard
 substrate, written by `_with_message_logging`), `escalation_queue`
 (Phase 5 human-review queue), `finetune_runs` (fine-tune/promotion-gate
-log), and `pipeline_runs` (the webapp's async run tracker).
+log), `pipeline_runs` (the webapp's async run tracker and job queue;
+`status` can be `halted`), `kill_switch`/`governance_audit`, `principals`,
+and `data_catalog`/`run_data_usage`. Tables added later are also created on
+first use by `shared/migrations.py`, since `db/schema.sql` only runs on a
+fresh volume.
 
 ### webapp/ composes three surfaces under one FastAPI origin
 
@@ -265,6 +275,16 @@ so the static frontend only ever talks to one server:
    (`pipeline_runner.py::summarize_result`); `claims` is Analyst's claims
    only, since it feeds the reviewer-correction form — Spatial/Biology
    findings reach the user through `report_html`.
+   The image and a labelled reference are optional (`pipeline_runs.image_uri`
+   is NULL for an expression-only run); a reference is checked against the
+   expression data at upload (`analysis/reference.py::check_reference`) and
+   refused alongside an image, since the fused path never reads it.
+   Large files arrive first through `/api/uploads` (`webapp/chunked.py`:
+   chunked, checksummed, resumable, content-addressed under
+   `uploads/<sha>/blob`) and are named in the run request; both routes go
+   through `webapp/inputs.py::prepare_inputs`, which stores an `.h5ad` as
+   uploaded and reads it backed -- don't reintroduce parsing and
+   re-serializing it (15 s and 7 GB for 705k cells).
 2. `GET /api/artifacts/heatmap` — proxies a stored heatmap's `s3://` URI
    into a real `image/png`, since `report/build.py`'s rendered
    `report_html` embeds the raw object-store URI no browser can load;
@@ -380,6 +400,80 @@ drops sentences that don't cite the findings they name. Both degrade to
 SDK against a mock transport, so they need the `anthropic` package but no
 API key or network. Keep new LLM uses inside this pattern: no model output
 may become a claim or change a confidence.
+
+### Every node runs inside the governance layer
+
+`build_graph()` wraps every node (seven agents plus `report`/`human_review`)
+in `governance/guard.py::governed`: kill-switch check before and after the
+step, data-URI validation, then the agent's policy
+(`governance/policy.py::POLICIES`: who it may address, which state keys it
+may write, whether it may claim) checked on its output *before* LangGraph
+merges it. A halt raises `RunHalted`, a breach `GovernanceViolation`; both
+stop the run and are audited. Consequences when changing agents:
+
+- A new state key an agent writes, a new `to_agent`, or a new claim
+  producer must also be added to its `AgentPolicy`, or the run stops with
+  a violation. `tests/test_governance.py` checks policies against
+  `CLAIM_PRODUCERS` and `AgentName`.
+- The kill-switch store is chosen at compile time: `compile_with_memory`
+  reads the process-wide `IN_MEMORY` store (no I/O -- the stub path stays
+  infra-free), `compile_with_postgres` reads the `kill_switch` table and
+  fails closed if it can't. `NEXUS_KILL_SWITCH=true` halts either.
+  Operators: `python -m nexus_agent.governance status|engage|release`, or
+  the webapp's `/api/governance/kill-switch` (an admin principal, or
+  `GOVERNANCE_ADMIN_TOKEN`).
+- Long work inside a node can call `governance.raise_if_halted()` (Vision
+  does between segmentation and embedding); otherwise a running node is
+  not pre-empted, only its output discarded.
+- Tests that engage the in-memory switch must `IN_MEMORY.clear()` after;
+  integration tests must use a `run:<uuid>` scope, never `global`, since
+  the dev Postgres is shared.
+
+### IAM, run execution and the data catalog
+
+- **People** (`iam/`): `AUTH_MODE=off` (default) makes every request
+  `ANONYMOUS_DEV` (admin); `token` requires a bearer token of an active,
+  unexpired principal; `oidc` accepts identity-provider JWTs
+  (`iam/oidc.py`: JWKS signature, issuer, audience, `exp` required; roles
+  via `OIDC_ROLES_CLAIM`/`OIDC_ROLE_MAP`) plus issued `nxa_` tokens. Gate
+  new routes with `Depends(require("<role>"))` -- roles nest admin ⊃
+  reviewer ⊃ submitter. With auth on, the report's heatmaps are inlined as
+  data: URIs (an `<img>` can't send a token).
+- **Agents** (`governance/registry.py`): the register is the one place an
+  agent's permissions are stated -- `POLICIES`, storage scopes and DB
+  grants all derive from it (`governance/data_access.py`). Inside a
+  governed step every `data/object_store.py` read/write is checked
+  (`ENFORCE_AGENT_STORAGE_SCOPES`, on by default): run inputs the agent
+  names plus its prefixes (`{run_id}`-scoped). A denial is audited and
+  re-raised when the step ends, even if the agent's own `except` swallowed
+  it. A new object-store key an agent reads or writes needs a register
+  entry, or real runs stop with a violation. With `AGENT_DB_ROLES=true`,
+  modules reached during a step connect through `shared/db.py::connect` as
+  the agent's own role (`python -m nexus_agent.governance
+  provision-db-roles` creates them from `db_grants`); a new table an agent
+  touches needs a grant there. Migrations stay on raw `psycopg.connect`.
+- **Tests**: a fake `put_*` must return a key-shaped URI
+  (`f"s3://fake/{key}"`), or a later agent's read of it is denied.
+- **Runs** (`jobs/`): `create_run` stores the submission's `params`;
+  `RUN_EXECUTOR=inprocess` executes in the webapp behind a semaphore,
+  `queue` leaves it to workers claiming with `FOR UPDATE SKIP LOCKED`.
+  Both heartbeat; stale `running` rows are requeued or failed
+  (`recover_stale`). A new `run_pipeline_job` keyword must be added to
+  `jobs/queue.py::_PARAM_KEYS` or queued runs silently drop it.
+- **Reference data** (`data/catalog.py`): `enrichment.fetch_library`,
+  `communication._cellphonedb_pairs` and `annotation._database` (markers)
+  read `catalog.pinned(...)` first (`DATA_CATALOG_MODE`; lookups cached
+  60 s); usage is recorded once per run through
+  `governance.guard.current_step()`, so it only records inside a governed
+  node. Critic admits a citation only if its passage is in the pinned
+  literature-corpus manifest (`agents/critic.py::_CatalogedCorpus`) and
+  reports drops in `payload["data_catalog"]`. Mode `off` must never touch
+  Postgres (benchmarks run without infra).
+- **Heatmaps** are computed in batches (`xai/gradcam.py::*_batch`, exact:
+  neither VGG16 nor the ViT mixes samples), via `critic.py::_batched_heatmaps`.
+- **Schema**: add new tables/columns to both `db/schema.sql` and
+  `shared/migrations.py::MIGRATIONS` (append-only, `IF NOT EXISTS`); code
+  that needs them calls `ensure_schema(dsn)` first.
 
 ### Best-effort persistence logs, it doesn't raise
 

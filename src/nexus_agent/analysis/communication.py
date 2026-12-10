@@ -28,8 +28,22 @@ LIGREC_MAX_FDR = 0.05
 TOP_INTERACTIONS_PER_PAIR = 5
 
 
-@lru_cache(maxsize=1)
+LIGAND_RECEPTOR_CATALOG_NAME = "omnipath/CellPhoneDB"
+
+
 def _cellphonedb_pairs() -> tuple[tuple[str, str], ...]:
+    """CellPhoneDB ligand-receptor pairs: the pinned catalog snapshot when
+    `data_catalog_mode` provides one (`data/catalog.py`), else OmniPath live."""
+    from nexus_agent.data import catalog
+
+    pairs = catalog.pinned(catalog.LIGAND_RECEPTOR, LIGAND_RECEPTOR_CATALOG_NAME)
+    if pairs is not None:
+        return tuple((str(s), str(t)) for s, t in pairs)
+    return fetch_live_cellphonedb_pairs()
+
+
+@lru_cache(maxsize=1)
+def fetch_live_cellphonedb_pairs() -> tuple[tuple[str, str], ...]:
     import omnipath as op
 
     df = op.interactions.import_intercell_network(

@@ -166,6 +166,53 @@ def _check_overlap(names: list[str], query_n: int, reference_n: int) -> None:
         )
 
 
+# Column names tried, in order, when no label column is given.
+DEFAULT_LABEL_KEYS = ("cell_type", "celltype", "cell_types", "CellType", "cell_type_label", "annotation", "subclass")
+MAX_LABEL_CATEGORIES = 500
+
+
+def label_columns(reference) -> list[str]:
+    """obs columns that could hold cell-type labels: text or categorical,
+    with between 2 and `MAX_LABEL_CATEGORIES` distinct values."""
+    out = []
+    for name, column in reference.obs.items():
+        if not (column.dtype == object or str(column.dtype) in ("category", "string")):
+            continue
+        if 2 <= column.nunique(dropna=True) <= MAX_LABEL_CATEGORIES:
+            out.append(str(name))
+    return out
+
+
+def check_reference(query, reference, label_key: str | None = None) -> dict:
+    """Validate a reference against a query before a run is queued, so a
+    wrong label column or a gene-symbol mismatch fails at upload rather
+    than minutes into the run. With no `label_key`, the first of
+    `DEFAULT_LABEL_KEYS` present is used, else the only candidate column.
+    Returns a summary; raises `ValueError` with what to fix."""
+    candidates = label_columns(reference)
+    if not label_key:
+        label_key = next((k for k in DEFAULT_LABEL_KEYS if k in reference.obs.columns), None)
+        if label_key is None and len(candidates) == 1:
+            label_key = candidates[0]
+        if label_key is None:
+            hint = f"candidates: {', '.join(candidates)}" if candidates else "it has no text or categorical columns"
+            raise ValueError(f"name the reference's cell-type label column ({hint})")
+    if label_key not in reference.obs.columns:
+        hint = f"candidates: {', '.join(candidates)}" if candidates else f"its columns are {list(reference.obs.columns)}"
+        raise ValueError(f"the reference has no column {label_key!r} ({hint})")
+    _, labels, dropped = _reference_labels(reference, label_key)
+    _, _, names = shared_genes(query.var_names, reference.var_names)
+    _check_overlap(names, query.n_vars, reference.n_vars)
+    types = sorted(set(labels) - set(dropped) - {"nan"})
+    return {
+        "label_key": label_key,
+        "n_cells": int(reference.n_obs),
+        "n_types": len(types),
+        "dropped_types": dropped,
+        "shared_genes": len(names),
+    }
+
+
 # ---------------------------------------------------------------------------
 # label transfer
 # ---------------------------------------------------------------------------

@@ -55,40 +55,72 @@ def grad_cam_plusplus(
 
     Returns an (H, W) float32 array normalized to [0, 1]. Runs a real
     forward+backward pass (not `torch.inference_mode()`, unlike
-    `embed_patch` -- Grad-CAM++ needs gradients), so it's slower than a
-    plain embedding call but still CPU-fast for a single patch.
+    `embed_patch` -- Grad-CAM++ needs gradients). For many cells use
+    `grad_cam_plusplus_batch`, which gives the same maps in far fewer passes.
+    """
+    return grad_cam_plusplus_batch(embedder, [patch], target_scalar_fn)[0]
+
+
+def grad_cam_plusplus_batch(
+    embedder: "Vgg16Embedder",
+    patches: list[np.ndarray],
+    target_scalar_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    *,
+    batch_size: int = 16,
+) -> list[np.ndarray]:
+    """`grad_cam_plusplus` for many patches, `batch_size` per forward and
+    backward pass. Exact, not an approximation: VGG16 has no batch
+    normalization, so no sample's output depends on another's, and the
+    gradient of the summed per-sample targets with respect to sample i's
+    activations is sample i's own gradient. `target_scalar_fn` is applied
+    to each sample's (1, C) pooled features separately.
     """
     target_layer = _last_conv2d(embedder._backbone)
-
-    activations: dict[str, torch.Tensor] = {}
-
-    def _forward_hook(_module: torch.nn.Module, _input: tuple, output: torch.Tensor) -> torch.Tensor:
-        # `retain_grad()` on the conv output itself (a non-leaf tensor), plus
-        # handing the *next* layer -- VGG's `nn.ReLU(inplace=True)` -- a clone
-        # to mutate instead of this tensor, rather than `register_full_backward_hook`:
-        # a full-backward-hook wraps the module's output in an autograd
-        # `BackwardHookFunction`, and the very next in-place ReLU mutating that
-        # wrapped view raises "view ... modified inplace" -- a known PyTorch
-        # gotcha for Grad-CAM on VGG-style backbones with in-place ReLU.
-        output.retain_grad()
-        activations["value"] = output
-        return output.clone()
-
-    handle_fwd = target_layer.register_forward_hook(_forward_hook)
     try:
-        tensor = torch.from_numpy(np.ascontiguousarray(patch)).permute(2, 0, 1)
-        tensor = embedder._preprocess(tensor).unsqueeze(0)
-        features = embedder._backbone(tensor)  # (1, C, H', W')
-        pooled = features.mean(dim=[2, 3])  # (1, C) -- same reduction embed_patch performs
-        target = target_scalar_fn(pooled) if target_scalar_fn is not None else pooled.sum()
-        embedder._backbone.zero_grad(set_to_none=True)
-        target.backward()
-    finally:
-        handle_fwd.remove()
+        device = next(embedder._backbone.parameters()).device
+    except StopIteration:
+        device = torch.device("cpu")
+    heatmaps: list[np.ndarray] = []
 
-    activation = activations["value"]  # (1, C, H', W')
-    grad = activation.grad  # (1, C, H', W'), populated by retain_grad() above
-    return _gradcam_pp_map(activation, grad, patch.shape[:2])
+    for start in range(0, len(patches), max(1, batch_size)):
+        chunk = patches[start : start + batch_size]
+        activations: dict[str, torch.Tensor] = {}
+
+        def _forward_hook(_module: torch.nn.Module, _input: tuple, output: torch.Tensor) -> torch.Tensor:
+            # `retain_grad()` on the conv output itself (a non-leaf tensor), plus
+            # handing the *next* layer -- VGG's `nn.ReLU(inplace=True)` -- a clone
+            # to mutate instead of this tensor, rather than `register_full_backward_hook`:
+            # a full-backward-hook wraps the module's output in an autograd
+            # `BackwardHookFunction`, and the very next in-place ReLU mutating that
+            # wrapped view raises "view ... modified inplace" -- a known PyTorch
+            # gotcha for Grad-CAM on VGG-style backbones with in-place ReLU.
+            output.retain_grad()
+            activations["value"] = output
+            return output.clone()
+
+        handle_fwd = target_layer.register_forward_hook(_forward_hook)
+        try:
+            tensor = torch.stack(
+                [embedder._preprocess(torch.from_numpy(np.ascontiguousarray(p)).permute(2, 0, 1)) for p in chunk]
+            ).to(device)
+            features = embedder._backbone(tensor)  # (B, C, H', W')
+            pooled = features.mean(dim=[2, 3])  # (B, C) -- same reduction embed_patch performs
+            if target_scalar_fn is None:
+                target = pooled.sum()
+            else:
+                target = torch.stack([target_scalar_fn(pooled[i : i + 1]) for i in range(len(chunk))]).sum()
+            embedder._backbone.zero_grad(set_to_none=True)
+            target.backward()
+        finally:
+            handle_fwd.remove()
+            embedder._backbone.zero_grad(set_to_none=True)
+
+        activation = activations["value"].detach().cpu()  # (B, C, H', W')
+        grad = activations["value"].grad.detach().cpu()
+        heatmaps.extend(
+            _gradcam_pp_map(activation[i : i + 1], grad[i : i + 1], p.shape[:2]) for i, p in enumerate(chunk)
+        )
+    return heatmaps
 
 
 def _gradcam_pp_map(activation: torch.Tensor, grad: torch.Tensor, size: tuple[int, int]) -> np.ndarray:
@@ -130,47 +162,80 @@ def grad_cam_plusplus_vit(embedder, patch: np.ndarray, target_latent: np.ndarray
 
     `patch`: (H, W, 3) uint8 RGB. Returns (H, W) float32 in [0, 1].
     """
+    return grad_cam_plusplus_vit_batch(embedder, [patch], [target_latent])[0]
+
+
+def grad_cam_plusplus_vit_batch(
+    embedder,
+    patches: list[np.ndarray],
+    target_latents: list[np.ndarray | None] | None = None,
+    *,
+    batch_size: int = 8,
+) -> list[np.ndarray]:
+    """`grad_cam_plusplus_vit` for many patches, `batch_size` per pass.
+    Exact for the same reason as `grad_cam_plusplus_batch`: a ViT's layer
+    norms and attention act within one image, so samples don't interact.
+    `target_latents[i]` (or None) is patch i's target."""
     model = embedder._model
     target_block = model.visual.transformer.resblocks[-1]
-    activations: dict[str, torch.Tensor] = {}
+    targets = list(target_latents) if target_latents is not None else [None] * len(patches)
+    if len(targets) != len(patches):
+        raise ValueError("target_latents must align with patches")
+    heatmaps: list[np.ndarray] = []
 
-    def _forward_hook(_module, _input, output):
-        output.retain_grad()
-        activations["value"] = output
+    for start in range(0, len(patches), max(1, batch_size)):
+        chunk = patches[start : start + batch_size]
+        chunk_targets = targets[start : start + batch_size]
+        n = len(chunk)
+        activations: dict[str, torch.Tensor] = {}
 
-    handle = target_block.register_forward_hook(_forward_hook)
-    try:
-        with torch.enable_grad():
-            latent = model.encode_image(embedder.image_tensor([patch]))  # (1, 768)
-            if target_latent is not None:
-                target_vec = torch.as_tensor(np.asarray(target_latent), dtype=latent.dtype, device=latent.device)
-                target = F.cosine_similarity(latent, target_vec.unsqueeze(0)).sum()
-            else:
-                target = (latent * F.normalize(latent, dim=-1).detach()).sum()
+        def _forward_hook(_module, _input, output):
+            output.retain_grad()
+            activations["value"] = output
+
+        handle = target_block.register_forward_hook(_forward_hook)
+        try:
+            with torch.enable_grad():
+                latent = model.encode_image(embedder.image_tensor(chunk))  # (B, 768)
+                per_sample = []
+                for i, target_latent in enumerate(chunk_targets):
+                    row = latent[i : i + 1]
+                    if target_latent is not None:
+                        target_vec = torch.as_tensor(np.asarray(target_latent), dtype=latent.dtype, device=latent.device)
+                        per_sample.append(F.cosine_similarity(row, target_vec.unsqueeze(0)).sum())
+                    else:
+                        per_sample.append((row * F.normalize(row, dim=-1).detach()).sum())
+                model.zero_grad(set_to_none=True)
+                torch.stack(per_sample).sum().backward()
+        finally:
+            handle.remove()
+            # The model is a shared, cached inference instance: don't leave
+            # parameter gradients (~2.5 GB for OmiCLIP) attached to it.
             model.zero_grad(set_to_none=True)
-            target.backward()
-    finally:
-        handle.remove()
-        # The model is a shared, cached inference instance: don't leave
-        # parameter gradients (~2.5 GB for OmiCLIP) attached to it.
-        model.zero_grad(set_to_none=True)
 
-    tokens = activations["value"]
-    grad = tokens.grad
-    if tokens.shape[0] != 1:  # sequence-first layout: (L, 1, D) -> (1, L, D)
-        tokens, grad = tokens.transpose(0, 1), grad.transpose(0, 1)
-    n_tokens = tokens.shape[1]
-    grid = int(math.isqrt(n_tokens))
-    if grid * grid != n_tokens:  # a leading class token
-        tokens, grad = tokens[:, 1:], grad[:, 1:]
-        grid = int(math.isqrt(n_tokens - 1))
-        if grid * grid != n_tokens - 1:
-            raise RuntimeError(f"cannot arrange {n_tokens} ViT tokens into a square patch grid")
+        tokens = activations["value"]
+        grad = tokens.grad
+        # open_clip >= 2.x runs its blocks batch-first (B, L, D); older
+        # releases were sequence-first (L, B, D).
+        if tokens.shape[0] != n and tokens.shape[1] == n:
+            tokens, grad = tokens.transpose(0, 1), grad.transpose(0, 1)
+        tokens, grad = tokens.detach().cpu(), grad.detach().cpu()
+        n_tokens = tokens.shape[1]
+        grid = int(math.isqrt(n_tokens))
+        if grid * grid != n_tokens:  # a leading class token
+            tokens, grad = tokens[:, 1:], grad[:, 1:]
+            grid = int(math.isqrt(n_tokens - 1))
+            if grid * grid != n_tokens - 1:
+                raise RuntimeError(f"cannot arrange {n_tokens} ViT tokens into a square patch grid")
 
-    def _as_map(x: torch.Tensor) -> torch.Tensor:  # (1, grid*grid, D) -> (1, D, grid, grid)
-        return x.transpose(1, 2).reshape(1, x.shape[2], grid, grid)
+        def _as_map(x: torch.Tensor) -> torch.Tensor:  # (1, grid*grid, D) -> (1, D, grid, grid)
+            return x.transpose(1, 2).reshape(1, x.shape[2], grid, grid)
 
-    return _gradcam_pp_map(_as_map(tokens.detach().cpu()), _as_map(grad.detach().cpu()), patch.shape[:2])
+        heatmaps.extend(
+            _gradcam_pp_map(_as_map(tokens[i : i + 1]), _as_map(grad[i : i + 1]), p.shape[:2])
+            for i, p in enumerate(chunk)
+        )
+    return heatmaps
 
 
 def attention_rollout(embedder: "Dinov2Embedder", patch: np.ndarray) -> np.ndarray:
