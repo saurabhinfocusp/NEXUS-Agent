@@ -886,6 +886,18 @@ refiner-not-LoRA fine-tune path) and the Art. VIII checklist below:
 
 **Scientific core**
 
+- [x] Critic gated only the last claim producer: `critic_node` thresholded
+      `history[-1].confidence` (Biology's, when enrichment runs), and a
+      failed spatial-structure test was an advisory flag. Whole-run nulls
+      (`run_comparison.py --end-to-end --null shuffle_coords,permute_genes`;
+      before the fix `examples_out/comparison_null_before_fix.json`): all 6
+      shuffled-coordinate runs passed with Spatial confidence 0.22-0.41 and
+      still reported niches and 7-110 ligand-receptor pairs; 2 of 6
+      permuted-gene runs passed. Fixed: Critic gates every producer
+      (`critic.py::_review`), and failed null tests withhold the claims they
+      govern (`agents/common.py::structure_withheld`), with a new
+      expression-structure test for Analyst (`analysis/structure.py`).
+      After: `examples_out/comparison_null.json`.
 - [ ] Cross-modal registration (Art. XII §1). Fusion requires Vision's
       cell count to equal the expression row count, which real
       Visium/HEST samples do not satisfy; `data/container.py::

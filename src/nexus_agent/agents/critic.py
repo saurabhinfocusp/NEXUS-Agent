@@ -21,7 +21,7 @@ import logging
 
 import numpy as np
 
-from nexus_agent.agents.common import build_envelope, evidence_claim_id, latest_message_from
+from nexus_agent.agents.common import build_envelope, evidence_claim_id, latest_message_from, structure_withheld
 from nexus_agent.graph.state import RunState
 from nexus_agent.shared.schemas import AgentName, Verdict
 from nexus_agent.shared.versioning import stamp
@@ -191,7 +191,7 @@ class _CatalogedCorpus:
         }
 
 
-def _generate_evidence_bundles(state: RunState) -> dict | None:
+def _generate_evidence_bundles(state: RunState, withheld: dict[str, str] | None = None) -> dict | None:
     """Real Art. VI §1 artifact generation: a Grad-CAM++ heatmap (when real
     Vision evidence exists for the cell), a SHAP gene-importance ranking
     (when real expression data AND a Phase 5 promoted classifier both
@@ -228,6 +228,8 @@ def _generate_evidence_bundles(state: RunState) -> dict | None:
 
     produced: list[tuple[AgentName, dict]] = []
     for agent in CLAIM_PRODUCERS:
+        if withheld and agent.value in withheld:
+            continue  # withheld claims never reach the report, so get no evidence
         message = latest_message_from(state, agent)
         if message is not None:
             produced.extend((agent, claim) for claim in message.payload.get("claims", []))
@@ -463,14 +465,62 @@ def _plausibility_review(state: RunState) -> dict | None:
 
 
 
-def critic_node(state: RunState) -> dict:
-    reviewed = state["history"][-1]  # the agent output under review
+def _review(state: RunState) -> tuple[Verdict, "object", list[str], dict, dict[str, str]]:
+    """`(verdict, reviewed message, reasoning, gated confidences, withheld)`.
+
+    Every claim producer that ran is gated on its own latest confidence, not
+    only the one that handed the run to Critic: with Spatial and Biology in
+    the plan the last message is Biology's, and gating only that let a
+    Spatial confidence of 0.22 through (whole-run null experiments,
+    `benchmark/comparison.py::make_null`). Producers whose claims a failed
+    null test withholds (`agents/common.py::structure_withheld`) are not
+    gated -- their claims are not reported -- and if every producer is
+    withheld there is nothing supported to report, so the run escalates.
+    The first producer in pipeline order that falls in the veto band is the
+    one vetoed, so everything downstream of it is recomputed too.
+    """
+    producers = [(a, m) for a in CLAIM_PRODUCERS if (m := latest_message_from(state, a)) is not None]
+    withheld = structure_withheld(state)
+    reasoning = [f"withheld {agent}: {why}" for agent, why in withheld.items()]
     forced = state.get("force_verdict")
-    verdict = forced or _default_verdict(reviewed.confidence)
+    if forced:
+        return forced, state["history"][-1], [f"verdict forced to {forced.value} for testing (force_verdict override)"], {}, withheld
+    if not producers:  # e.g. a Vision-only plan: review the message that reached Critic
+        reviewed = state["history"][-1]
+        verdict = _default_verdict(reviewed.confidence)
+        return verdict, reviewed, [
+            f"reviewed {reviewed.from_agent.value} confidence {reviewed.confidence:.2f} vs. thresholds "
+            f"(escalate < {ESCALATE_CONFIDENCE_THRESHOLD}, veto < {VETO_CONFIDENCE_THRESHOLD}) -> {verdict.value}"
+        ], {}, withheld
+    gated = [(a, m) for a, m in producers if a.value not in withheld]
+    if not gated:
+        reasoning.append("every claim producer's output is withheld by a failed null test; nothing to report")
+        return Verdict.ESCALATE, producers[0][1], reasoning, {}, withheld
+    confidences = {a.value: round(float(m.confidence), 4) for a, m in gated}
+    verdicts = [(a, m, _default_verdict(m.confidence)) for a, m in gated]
+    for wanted in (Verdict.ESCALATE, Verdict.VETO):
+        hit = next(((a, m) for a, m, v in verdicts if v == wanted), None)
+        if hit is not None:
+            verdict, reviewed = wanted, hit[1]
+            break
+    else:
+        verdict, reviewed = Verdict.PASS, gated[-1][1]
+    reasoning.append(
+        "gated each producer's confidence ("
+        + ", ".join(f"{a} {c:.2f}" for a, c in confidences.items())
+        + f") vs. thresholds (escalate < {ESCALATE_CONFIDENCE_THRESHOLD}, veto < {VETO_CONFIDENCE_THRESHOLD}) "
+        f"-> {verdict.value}" + (f" on {reviewed.from_agent.value}" if verdict != Verdict.PASS else "")
+    )
+    return verdict, reviewed, reasoning, confidences, withheld
+
+
+def critic_node(state: RunState) -> dict:
+    forced = state.get("force_verdict")
+    verdict, reviewed, reasoning, gated, withheld = _review(state)
 
     prior_vetoes = sum(
         1
-        for m in state["history"][:-1]
+        for m in state["history"]
         if m.from_agent == AgentName.CRITIC
         and m.to_agent == reviewed.from_agent
         and m.payload.get("verdict") == Verdict.VETO.value
@@ -478,6 +528,11 @@ def critic_node(state: RunState) -> dict:
     veto_cap_hit = not forced and verdict == Verdict.VETO and prior_vetoes >= MAX_VETOES_PER_AGENT
     if veto_cap_hit:
         verdict = Verdict.ESCALATE
+        reasoning.append(
+            f"{reviewed.from_agent.value} was already vetoed {prior_vetoes} time(s) this run "
+            f"(cap: {MAX_VETOES_PER_AGENT}) and is still in the veto band; escalating to human "
+            "review instead of re-routing again (Art. IV §3)"
+        )
 
     to_agent = {
         Verdict.PASS: AgentName.REPORT,
@@ -485,26 +540,13 @@ def critic_node(state: RunState) -> dict:
         Verdict.ESCALATE: AgentName.HUMAN_REVIEW,
     }[verdict]
 
-    # Retained structured reasoning (Art. IV §2) -- persisted as part of the
-    # checkpointed MessageEnvelope, not just logged for debugging.
-    if forced:
-        reasoning = [f"verdict forced to {verdict.value} for testing (force_verdict override)"]
-    else:
-        reasoning = [
-            f"reviewed confidence {reviewed.confidence:.2f} vs. thresholds "
-            f"(escalate < {ESCALATE_CONFIDENCE_THRESHOLD}, veto < {VETO_CONFIDENCE_THRESHOLD}) -> {verdict.value}"
-        ]
-        if veto_cap_hit:
-            reasoning.append(
-                f"{reviewed.from_agent.value} was already vetoed {prior_vetoes} time(s) this run "
-                f"(cap: {MAX_VETOES_PER_AGENT}) and is still in the veto band; escalating to human "
-                "review instead of re-routing again (Art. IV §3)"
-            )
-
     payload = {
         "component_version": stamp(AgentName.CRITIC).model_dump(mode="json"),
         "verdict": verdict.value,
+        "reviewed_agent": reviewed.from_agent.value,
         "reviewed_confidence": reviewed.confidence,
+        "gated_confidences": gated,
+        "withheld": withheld,
         "reasoning": reasoning,
     }
     if verdict == Verdict.VETO:
@@ -515,7 +557,7 @@ def critic_node(state: RunState) -> dict:
         )
 
     if verdict == Verdict.PASS and reviewed.from_agent in CLAIM_PRODUCERS:
-        catalog_check = _generate_evidence_bundles(state)
+        catalog_check = _generate_evidence_bundles(state, withheld)
         if catalog_check is not None:
             payload["data_catalog"] = catalog_check
             if catalog_check["uncatalogued_citations_dropped"]:

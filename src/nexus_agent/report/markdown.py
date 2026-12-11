@@ -137,6 +137,18 @@ def _summary(ctx: dict) -> list[str]:
     return out + [""]
 
 
+def _withheld(ctx: dict) -> list[str]:
+    from nexus_agent.report.findings import _WITHHELD_WHAT
+
+    withheld = ctx.get("withheld") or {}
+    if not withheld:
+        return []
+    out = ["## Withheld by Critic: failed a null control", "",
+           "These results were computed but are not reported, because the data gave no evidence for them.", ""]
+    out += [f"- **{_md(_WITHHELD_WHAT.get(a, a))}** ({_md(a)}): {_md(why)}" for a, why in withheld.items()]
+    return out + [""]
+
+
 def _flags_and_limits(plausibility: dict) -> list[str]:
     out: list[str] = []
     flags = plausibility.get("flags", [])
@@ -318,6 +330,8 @@ def render_report_markdown(
     (None when there are only per-claim results); `map_filename` and
     `tables` name the files written beside the `.md` that it links."""
     out = ["# NEXUS-Agent report", "", f"Run `{report.run_id}` · Task `{report.task_id}`", ""]
+    if ctx:
+        out += _withheld(ctx)
     if ctx and (ctx["spatial"] or ctx["annotation"] or ctx["biology_ran"]):
         out += _summary(ctx)
         out += _flags_and_limits(ctx["plausibility"])

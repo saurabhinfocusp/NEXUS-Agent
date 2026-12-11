@@ -54,7 +54,10 @@ python scripts/run_benchmark.py --output examples_out/benchmark.json
 python scripts/fetch_platform_datasets.py
 python scripts/run_comparison.py --platforms --end-to-end --output examples_out/comparison.json
 # (--end-to-end also saves each run's report.md + map + CSVs + HTML to
-# examples_out/reports/<dataset>/ via report/export.py::save_report)
+# examples_out/reports/<dataset>/ via report/export.py::save_report, then
+# deletes that run's rows from the shared Postgres -- message_log,
+# xai_evidence, escalation_queue, ... (comparison.py::BENCHMARK_RUN_TABLES;
+# never governance_audit) -- unless --keep-db-rows)
 
 # Reference-based cell typing (label transfer, deconvolution) against
 # published labels and pseudo-spots; --scvi adds scANVI and Stereoscope
@@ -127,14 +130,29 @@ from agent code alone:
   default off); Spatial's edge goes to Biology or Critic the same way.
 - Critic's edge is the only path from a claim producer to a terminal node:
   `pass` → `report`, `escalate` → `human_review`, `veto` → back to
-  `state["history"][-2].from_agent` (the agent whose output Critic just
-  rejected), never to a terminal node directly.
+  Critic's envelope's `to_agent` (the producer it vetoed), never to a
+  terminal node directly.
+- Critic gates *every* claim producer's latest confidence
+  (`critic.py::_review`), not just the message that reached it: the first
+  producer in pipeline order in the veto band is the one vetoed, so
+  everything downstream reruns. Gating only `history[-1]` let a Spatial
+  confidence of 0.22 pass behind Biology's.
+- Failed null tests withhold claims
+  (`agents/common.py::structure_withheld`): no expression structure
+  (`analysis/structure.py`, parallel analysis on counts, run by Analyst
+  before normalization) withholds Analyst, Spatial and Biology; no spatial
+  structure (`DomainResult.spatially_structured`) withholds Spatial, and
+  Biology then tests expression clusters instead of niches. Withheld
+  producers are not gated, get no evidence, and are left out of
+  `collect_report_claims`/`findings_context_for`; all withheld → escalate.
+  Test with `run_comparison.py --end-to-end --null shuffle_coords,permute_genes`.
 
 Two consequences of that shape that are easy to get wrong:
 
 - `human_review` has two ways in (Critic's `escalate`, QC's `fail`), and
   only the first has Critic's envelope last in `history`. Use
-  `graph/build.py::escalated_message` rather than indexing `history[-2]`.
+  `graph/build.py::escalated_message` (which follows Critic's
+  `reviewed_agent`) rather than indexing `history[-2]`.
 - Vetoes are capped: after `agents/critic.py::MAX_VETOES_PER_AGENT` vetoes
   of the same agent in one run, Critic escalates instead. Real-path agents
   recompute a deterministic result on retry, so an uncapped veto would loop

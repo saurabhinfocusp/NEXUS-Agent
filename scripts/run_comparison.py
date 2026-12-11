@@ -41,6 +41,15 @@ def main() -> None:
     parser.add_argument("--end-to-end", action="store_true", help="also run D (needs Postgres, MinIO, network)")
     parser.add_argument("--report-dir", type=Path, default=REPO_ROOT / "examples_out" / "reports",
                         help="where D saves each run's report.md, map, tables and HTML (one folder per dataset)")
+    parser.add_argument(
+        "--null", default="",
+        help="with --end-to-end, also run D on null data: comma list of shuffle_coords,permute_genes",
+    )
+    parser.add_argument(
+        "--keep-db-rows", action="store_true",
+        help="with --end-to-end, keep each run's message/evidence/escalation rows in the shared database "
+             "(default: deleted once the run's report is saved)",
+    )
     parser.add_argument("--experiments", default="ABCEF", help="letters to run (D also needs --end-to-end)")
     parser.add_argument("--c2s", action="store_true",
                         help="add C2S-Scale (Gemma-2 2B) to B; needs a GPU and downloads ~6 GB once")
@@ -81,7 +90,14 @@ def main() -> None:
                 print(f"    failed: {exc!r}")
         if args.end_to_end:
             print(f"[D] end-to-end {name}", flush=True)
-            results["end_to_end"].append(cmp.end_to_end(name, args.data_dir, max_cells=args.max_cells, report_dir=args.report_dir))
+            results["end_to_end"].append(cmp.end_to_end(name, args.data_dir, max_cells=args.max_cells, report_dir=args.report_dir,
+                                                          keep_db_rows=args.keep_db_rows))
+            for kind in filter(None, args.null.split(",")):
+                print(f"[D] end-to-end {name} null={kind}", flush=True)
+                results["end_to_end"].append(
+                    cmp.end_to_end(name, args.data_dir, max_cells=args.max_cells, report_dir=args.report_dir, null=kind,
+                                   keep_db_rows=args.keep_db_rows)
+                )
 
     if "E" in args.experiments and {"targeted_visium_breast", "parent_visium_breast"} <= set(names):
         print("[E] targeted panel vs whole transcriptome", flush=True)

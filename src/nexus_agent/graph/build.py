@@ -35,7 +35,7 @@ from langgraph.graph.state import CompiledStateGraph
 
 from nexus_agent.agents.analyst import analyst_node
 from nexus_agent.agents.biology import biology_node
-from nexus_agent.agents.common import evidence_claim_id, latest_message_from
+from nexus_agent.agents.common import evidence_claim_id, latest_message_from, structure_withheld
 from nexus_agent.agents.coordinator import coordinator_node
 from nexus_agent.agents.critic import CLAIM_PRODUCERS, critic_node
 from nexus_agent.agents.qc import qc_node
@@ -56,7 +56,10 @@ def collect_report_claims(state: RunState) -> list[dict]:
     `evidence_claim_id` Critic stored each claim's evidence bundle under.
     """
     claims: list[dict] = []
+    withheld = structure_withheld(state)
     for agent in CLAIM_PRODUCERS:
+        if agent.value in withheld:
+            continue  # a failed null test withholds these claims (agents/common.py)
         message = latest_message_from(state, agent)
         if message is None:
             continue
@@ -84,6 +87,11 @@ def escalated_message(state: RunState) -> MessageEnvelope:
     """
     history = state["history"]
     if history[-1].from_agent == AgentName.CRITIC and len(history) >= 2:
+        reviewed = history[-1].payload.get("reviewed_agent")
+        if reviewed:
+            message = latest_message_from(state, AgentName(reviewed))
+            if message is not None:
+                return message
         return history[-2]
     return history[-1]
 
@@ -181,7 +189,11 @@ def findings_context_for(state: RunState) -> dict:
     claim producer and Critic's plausibility review."""
     from nexus_agent.report.findings import findings_context
 
+    withheld = structure_withheld(state)
+
     def _payload(agent):
+        if agent.value in withheld:
+            return None
         message = latest_message_from(state, agent)
         return message.payload if message is not None else None
 
@@ -190,6 +202,7 @@ def findings_context_for(state: RunState) -> dict:
         spatial_payload=_payload(AgentName.SPATIAL),
         biology_payload=_payload(AgentName.BIOLOGY),
         critic_payload=_payload(AgentName.CRITIC),
+        withheld=withheld,
     )
 
 
@@ -312,9 +325,9 @@ def _critic_router(state: RunState) -> str:
     if verdict == Verdict.ESCALATE:
         return "human_review"
     if verdict == Verdict.VETO:
-        # The message critic just reviewed (second-to-last, since critic's own
-        # envelope was appended last) tells us who to route back to.
-        return state["history"][-2].from_agent.value
+        # Critic addresses its veto to the producer it vetoed, which need not
+        # be the agent that handed it the run (it gates every producer).
+        return state["history"][-1].to_agent.value
     raise ValueError(f"critic produced no routable verdict: {verdict!r}")
 
 

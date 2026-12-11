@@ -224,6 +224,19 @@ def _annotate_with_reference(adata, reference_uri: str, label_key: str, spot_bas
     return claims, result.reasoning, {**fields, "reference": info}
 
 
+def _test_expression_structure(adata) -> None:
+    """Null control for every expression-derived claim
+    (`analysis/structure.py`), run on the counts before normalization and
+    kept in `adata.uns` for `_annotate_expression_only`. Critic withholds
+    the claims when it fails; if it cannot run, nothing is withheld."""
+    try:
+        from nexus_agent.analysis.structure import expression_structure
+
+        adata.uns["nexus_expression_structure"] = expression_structure(adata)
+    except Exception:  # noqa: BLE001 -- a guard, not a step the run depends on
+        logger.warning("expression-structure test failed", exc_info=True)
+
+
 def _annotate_expression_only(state: RunState, adata, expression_uri: str):
     """Expression-only cell typing: from a labelled reference when the goal
     gives one (`_annotate_with_reference`), else from canonical markers
@@ -245,6 +258,15 @@ def _annotate_expression_only(state: RunState, adata, expression_uri: str):
         "species": resolve_species(adata.var_names, species_override),
         "resolution": "spot" if spot_based else "cell",
     }
+    structure = adata.uns.get("nexus_expression_structure")
+    if structure is not None:
+        base["expression_structure"] = structure
+        if structure.get("structured") is False:
+            reasoning.append(
+                "no expression structure: leading principal component "
+                f"{structure['eigenvalue_ratio']:.2f}x the largest under per-gene permutation "
+                f"(p = {structure['p_value']:.2f}); expression-derived claims will be withheld"
+            )
     if reference_uri:
         try:
             claims, reference_reasoning, fields = _annotate_with_reference(adata, reference_uri, label_key, spot_based)
@@ -478,6 +500,7 @@ def analyst_node(state: RunState) -> dict:
         from nexus_agent.data.object_store import get_anndata
 
         adata = get_anndata(expression_uri)
+        _test_expression_structure(adata)  # on counts, before normalization
         normalize(adata)
         claims, confidence, reasoning, annotation = _annotate_expression_only(state, adata, expression_uri)
         provenance_records = []
