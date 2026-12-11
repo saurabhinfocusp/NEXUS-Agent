@@ -226,6 +226,22 @@ def _executive_summary(ctx: dict) -> str:
     return f'<section class="nx-summary"><h2>Summary</h2><ul>{"".join(lines)}</ul></section>'
 
 
+_WITHHELD_WHAT = {"analyst": "Cell types", "spatial": "Niches and cell-cell signalling", "biology": "Pathways"}
+
+
+def _withheld(ctx: dict) -> str:
+    items = "".join(
+        f"<li><b>{_e(_WITHHELD_WHAT.get(agent, agent))}</b> ({_e(agent)}): {_e(why)}</li>"
+        for agent, why in (ctx.get("withheld") or {}).items()
+    )
+    return (
+        '<section class="nx-flags"><h3>Withheld by Critic: failed a null control</h3>'
+        f"<p>These results were computed but are not reported, because the data gave no evidence for them.</p><ul>{items}</ul></section>"
+        if items
+        else ""
+    )
+
+
 def _flags_and_limits(plausibility: dict) -> str:
     out = ""
     flags = plausibility.get("flags", [])
@@ -411,6 +427,7 @@ def findings_context(
     spatial_payload: dict | None,
     biology_payload: dict | None,
     critic_payload: dict | None,
+    withheld: dict[str, str] | None = None,
 ) -> dict:
     biology_claims = [
         c for c in (biology_payload or {}).get("claims", []) if c.get("source_db") and c.get("source_db") != "stub"
@@ -432,6 +449,9 @@ def findings_context(
         "pathways_by_group": dict(pathways_by_group),
         "plausibility": plausibility,
         "flagged_niches": flagged,
+        # {agent: reason}: claims a failed null test kept out of the report
+        # (agents/common.py::structure_withheld); their payloads arrive as None.
+        "withheld": dict(withheld or {}),
     }
 
 
@@ -439,8 +459,8 @@ def render_findings_html(ctx: dict, *, map_png: bytes | None = None) -> str:
     """Everything above the per-claim details; "" when there is nothing
     beyond per-claim output to show (e.g. the image-fusion path today)."""
     if not (ctx["spatial"] or ctx["annotation"] or ctx["biology_ran"]):
-        return ""
-    parts = [_STYLE, _executive_summary(ctx), _flags_and_limits(ctx["plausibility"])]
+        return f"{_STYLE}{_withheld(ctx)}" if ctx.get("withheld") else ""
+    parts = [_STYLE, _executive_summary(ctx), _withheld(ctx), _flags_and_limits(ctx["plausibility"])]
     if map_png:
         data = base64.b64encode(map_png).decode()
         parts.append(f'<section><h2>Spatial map</h2><img class="nx-map" alt="spatial domains" src="data:image/png;base64,{data}"></section>')

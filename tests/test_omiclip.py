@@ -125,8 +125,15 @@ class _TinyOmiclip:
         ).eval()
 
     def image_tensor(self, patches):
-        tensor = torch.stack([torch.from_numpy(np.ascontiguousarray(p)).permute(2, 0, 1).float() / 255 for p in patches])
-        return torch.nn.functional.interpolate(tensor, size=(56, 56), mode="bilinear")
+        # Resize each patch before stacking, as the real preprocess does --
+        # cell crops differ in size.
+        return torch.cat([
+            torch.nn.functional.interpolate(
+                torch.from_numpy(np.ascontiguousarray(p)).permute(2, 0, 1).float().unsqueeze(0) / 255,
+                size=(56, 56), mode="bilinear",
+            )
+            for p in patches
+        ])
 
 
 def test_vit_gradcam_returns_a_normalized_map_at_patch_resolution():
@@ -211,3 +218,18 @@ def test_analyst_leaves_agreement_unset_for_other_encoders(monkeypatch):
     claims, *_ = _run_fused(monkeypatch)  # fixture cells use embedding_model_version="test-stub"
 
     assert all(c.modality_agreement is None for c in claims)
+
+
+def test_batched_vit_gradcam_matches_one_patch_at_a_time():
+    from nexus_agent.xai.gradcam import grad_cam_plusplus_vit, grad_cam_plusplus_vit_batch
+
+    embedder = _TinyOmiclip()
+    rng = np.random.default_rng(2)
+    patches = [(rng.random(shape) * 255).astype(np.uint8) for shape in ((30, 22, 3), (28, 28, 3), (40, 18, 3))]
+    targets = [_unit(rng.normal(size=(1, 32)))[0], None, _unit(rng.normal(size=(1, 32)))[0]]
+
+    batched = grad_cam_plusplus_vit_batch(embedder, patches, targets, batch_size=2)
+
+    for patch, target, together in zip(patches, targets, batched):
+        np.testing.assert_allclose(together, grad_cam_plusplus_vit(embedder, patch, target), atol=1e-4)
+    assert all(p.grad is None for p in embedder._model.parameters())

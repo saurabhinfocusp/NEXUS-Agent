@@ -289,6 +289,44 @@ does not override institutional data governance.
 regulatory and clinical trust by making its evidence inspectable (Article VI),
 not by claims of accuracy alone.
 
+**Section 4. Kill switch.** An authorized operator must be able to stop the
+system's agents at any time: every run (global scope), one agent wherever it
+would run (agent scope), or a single run (run scope). The switch is checked
+before and after every agent step, so a halted run takes no further step and
+output produced while the switch was engaged is discarded rather than
+merged. Where the switch's state cannot be read, the run halts (fail
+closed). Engaging and releasing the switch are recorded with who did it and
+why; a halted run keeps its state as of the last completed step for
+inspection.
+
+**Section 5. Governance and security in every agent.** No agent runs
+outside the governance layer. Each agent is an identity with an explicit,
+least-privilege policy stating which agents it may address, which run-state
+fields it may write, and whether it may make biological claims; only the
+Critic may set a verdict, and only the claim producers named in Article
+III, Section 2 may make claims. An output exceeding its agent's policy, a
+message signed as another agent or addressed to another run, or a data
+reference outside the permitted object store stops the run and is audited.
+Each agent's access to data is likewise least-privilege: it reads only the
+run inputs and stores its register entry names, writes only its own run's
+artifacts, and, where per-agent database roles are enabled, connects as a
+role holding only the grants the register lists.
+Administrative actions are authenticated and disabled unless explicitly
+configured. People are identities too: outside local development every
+request is made by a named principal holding a role (submitter, reviewer,
+admin), and a correction is attributed to the reviewer who is logged in,
+not to a name typed into a form.
+
+**Section 6. One source of reference data.** The reference data a claim
+rests on (gene-set libraries, ligand-receptor pairs, marker sets, labelled
+references) is drawn from versioned, checksummed snapshots in the data
+catalog, not fetched live at analysis time; a snapshot whose content does
+not match its checksum is refused. Each run records which snapshots its
+agents used, and the report lists them. The Critic admits a retrieved
+literature passage as a citation only if it belongs to the catalogued
+corpus. Where a deployment still allows a
+live fetch, that is logged as unpinned.
+
 ---
 
 ## Article XI — Roadmap Alignment
@@ -471,6 +509,7 @@ implementation detail.
 | 1.3 | 2026-11-17 | Article XII, Sections 2 and 5: made the OmiCLIP image encoder (Chen et al., Nature Methods 2025; Loki release, BSD-3-Clause, pinned revision `8e08d3a`) the default morphology encoder in place of DINOv2, kept VGG16 as the low-compute fallback and DINOv2 as an alternative, and added image-expression agreement as reported (not confidence-bearing) evidence. Section 5 now allows Grad-CAM++ over a ViT's final-block patch tokens, since OmiCLIP pools through an attentional pooler rather than its class token, which attention rollout would trace. Reason: a visual-omics encoder trained on paired H&E and transcriptomics is closer to Article V's fusion goal than a natural-image encoder, and its shared space gives a cross-modal consistency signal. Affects Core Principles 2, 4 and 5 (Article II): OmiCLIP was trained on Visium spot patches, so its use on single-cell crops is unvalidated until measured under Article VIII. | Saurabh Gupta, Infocusp |
 | 1.4 | 2026-11-27 | Article III, Section 1 (Spatial Transcriptomics, Biology and Critic duties as exercised under Section 4): the Spatial Agent now defines spatial domains from expression plus neighbourhood expression with a data-chosen count, reports per-domain bootstrap stability and a shuffled-coordinate control, builds its graph per tissue section, and tests ligand-receptor signalling between adjacent domains; the Biology Agent tests each domain's stable marker genes against the measured genes as background, reports only FDR < 0.05, and states confidence as the bootstrap stability of a term's genes rather than a transform of its p-value; the Analyst labels expression-only cells from canonical marker scores (still provisional under Article V, Section 1); the Critic records advisory plausibility flags. Reason: enrichment against the whole genome reported a targeted panel's design as biology with high stated confidence, fixed-count expression-only "niches" were not spatial claims, and a multi-section sample linked cells across slices. Affects Core Principles 1 and 4 (Article II) and founding weakness 5 (Article I, Section 3); measured on five public platforms per Article VIII (`scripts/run_benchmark.py`). | Pending ratification by the Project Lead |
 | 1.5 | 2026-12-03 | Article III, Section 1 duties and Article VI, Section 2, as revised after benchmarking against simpler baselines on 13 public datasets (MERFISH ×2, seqFISH, Slide-seqV2, Xenium, Visium, Targeted Visium; `scripts/run_comparison.py`). (1) QC Agent: the expression score is the share of cells passing per-cell filters (count floor, 5-MAD low-count outlier rule, mitochondrial share) rather than one minus the mean mitochondrial share, which rejected a normal brain Visium sample; image tissue coverage now treats the bright background of a brightfield (H&E) slide as background. The QC output (Article XII, Section 11) gains `cells_passing_fraction` in its expression metrics. (2) Spatial Transcriptomics Agent: domains are graph communities (Louvain) of the same expression-plus-neighbourhood features, replacing a k chosen by silhouette that picked two domains on both MERFISH brain sets; agreement with published labels rose (e.g. ARI 0.19 → 0.67 on Allen MERFISH). (3) Biology Agent: the enrichment universe is the measured genes that the gene-set library annotates, and g:Profiler is restricted to pathway/process sources; against all measured genes, 16–45% of random gene lists came back significant, now 0–4% on all 13 datasets. (4) Analyst (expression-only labelling): fuller canonical marker lists with per-type subprograms, brain-plausible immune types only, lower score/margin thresholds; and each cell's confidence is now the share of its expression neighbours whose own top-scoring type matches the call, replacing the cluster bootstrap share, which stated ~0.99 on calls right 46% of the time (calibration error on Slide-seqV2 0.39 → 0.06; `scripts/plot_calibration.py`). Reason: Article VI, Section 2's confidence must mean something, and each change was prompted by a measured failure rather than a design preference. No Article XII, Section 6 or 7 threshold changes. Measured against Section 7 the system is not yet production-ready: domain ARI reaches 0.58–0.67 on Allen MERFISH and the two labelled Visium brain sets and 0.35 on Moffitt MERFISH (bar: ≥ 0.70); cell typing is benchmarked as accuracy (75–93% on MERFISH, 26% on Slide-seqV2), not yet as the macro-F1 Section 7 specifies; and a generic expression-only baseline still beats both on most sets. Affects Core Principles 1 and 4 (Article II). | Pending ratification by the Project Lead |
+| 1.6 | 2026-12-09 | Article X, new Sections 4 (kill switch), 5 (governance and security in every agent, including authenticated people with roles) and 6 (one source of reference data: `data/catalog.py`, `run_data_usage`, the report's Data sources section). Implemented in `src/nexus_agent/governance/`: a kill switch with global, per-agent and per-run scopes (environment variable, in-process store, and a Postgres `kill_switch` table read by `compile_with_postgres` runs and the webapp, failing closed); per-agent policies enforced on every node's output before it enters run state; data-URI validation on every step; a `governance_audit` trail; and admin-token-protected webapp endpoints. Reason: Article III, Section 2's routing and Article VI's evidence rules were enforced only by each agent's own code; nothing stopped a faulty agent from exceeding its role, and nothing let an operator stop the system. No Article XII threshold changes. Affects Core Principle on traceability (Article II) and Article X, Section 3. | Pending ratification by the Project Lead |
 
 ---
 

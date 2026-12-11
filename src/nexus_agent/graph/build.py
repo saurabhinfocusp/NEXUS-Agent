@@ -24,6 +24,7 @@ claim-producing specialist directly to a terminal node.
 from __future__ import annotations
 
 import logging
+import time
 from contextlib import contextmanager
 from typing import Iterator
 
@@ -34,7 +35,7 @@ from langgraph.graph.state import CompiledStateGraph
 
 from nexus_agent.agents.analyst import analyst_node
 from nexus_agent.agents.biology import biology_node
-from nexus_agent.agents.common import evidence_claim_id, latest_message_from
+from nexus_agent.agents.common import evidence_claim_id, latest_message_from, structure_withheld
 from nexus_agent.agents.coordinator import coordinator_node
 from nexus_agent.agents.critic import CLAIM_PRODUCERS, critic_node
 from nexus_agent.agents.qc import qc_node
@@ -55,7 +56,10 @@ def collect_report_claims(state: RunState) -> list[dict]:
     `evidence_claim_id` Critic stored each claim's evidence bundle under.
     """
     claims: list[dict] = []
+    withheld = structure_withheld(state)
     for agent in CLAIM_PRODUCERS:
+        if agent.value in withheld:
+            continue  # a failed null test withholds these claims (agents/common.py)
         message = latest_message_from(state, agent)
         if message is None:
             continue
@@ -83,6 +87,11 @@ def escalated_message(state: RunState) -> MessageEnvelope:
     """
     history = state["history"]
     if history[-1].from_agent == AgentName.CRITIC and len(history) >= 2:
+        reviewed = history[-1].payload.get("reviewed_agent")
+        if reviewed:
+            message = latest_message_from(state, AgentName(reviewed))
+            if message is not None:
+                return message
         return history[-2]
     return history[-1]
 
@@ -135,9 +144,44 @@ def _report_node(state: RunState) -> dict:
 
     return {
         "report_html": render_report_html(
-            report, narrative_html=_narrative_html(report), findings_html=_findings_html(state)
+            report,
+            narrative_html=_narrative_html(report),
+            findings_html=_findings_html(state) + _data_sources_html(state["run_id"]),
         )
     }
+
+
+def _data_sources_html(run_id) -> str:
+    """The catalogued reference-data versions this run's agents used
+    (`data/catalog.py`), so a reader can see what the claims rest on. Empty
+    when the catalog is off or nothing catalogued was used; best effort."""
+    from nexus_agent.shared.config import settings
+
+    if settings.data_catalog_mode == "off":
+        return ""
+    try:
+        import html
+
+        from nexus_agent.data.catalog import usage_for_run
+
+        usage = usage_for_run(settings.postgres_dsn, run_id)
+    except Exception:
+        logger.warning("could not list data sources for run %s", run_id, exc_info=True)
+        return ""
+    if not usage:
+        return ""
+    rows = "".join(
+        f"<tr><td>{html.escape(u['agent'] or '')}</td><td>{html.escape(u['kind'])}</td>"
+        f"<td>{html.escape(u['name'])}</td><td>{html.escape(u['version'])}</td>"
+        f"<td><code>{u['sha256'][:12]}</code></td></tr>"
+        for u in usage
+    )
+    return (
+        '<section class="data-sources"><h2>Data sources</h2>'
+        "<p>Pinned reference data used by this run (data catalog snapshots, checksum-verified).</p>"
+        "<table><tr><th>Agent</th><th>Kind</th><th>Name</th><th>Version</th><th>SHA-256</th></tr>"
+        f"{rows}</table></section>"
+    )
 
 
 def findings_context_for(state: RunState) -> dict:
@@ -145,7 +189,11 @@ def findings_context_for(state: RunState) -> dict:
     claim producer and Critic's plausibility review."""
     from nexus_agent.report.findings import findings_context
 
+    withheld = structure_withheld(state)
+
     def _payload(agent):
+        if agent.value in withheld:
+            return None
         message = latest_message_from(state, agent)
         return message.payload if message is not None else None
 
@@ -154,6 +202,7 @@ def findings_context_for(state: RunState) -> dict:
         spatial_payload=_payload(AgentName.SPATIAL),
         biology_payload=_payload(AgentName.BIOLOGY),
         critic_payload=_payload(AgentName.CRITIC),
+        withheld=withheld,
     )
 
 
@@ -276,10 +325,36 @@ def _critic_router(state: RunState) -> str:
     if verdict == Verdict.ESCALATE:
         return "human_review"
     if verdict == Verdict.VETO:
-        # The message critic just reviewed (second-to-last, since critic's own
-        # envelope was appended last) tells us who to route back to.
-        return state["history"][-2].from_agent.value
+        # Critic addresses its veto to the producer it vetoed, which need not
+        # be the agent that handed it the run (it gates every producer).
+        return state["history"][-1].to_agent.value
     raise ValueError(f"critic produced no routable verdict: {verdict!r}")
+
+
+_bus = None
+
+
+def _publish_to_bus(messages, run_id) -> None:
+    """Mirror every message onto the Redis bus (`bus/client.py`, signed per
+    agent when `BUS_SIGNING_SECRET` is set) when `BUS_PUBLISH_ENABLED`, so
+    other services can follow runs as they happen. Control flow still comes
+    from graph state: the stream is an outbound event feed, never read back
+    by the graph. Best-effort: a Redis failure is logged, the run continues.
+    """
+    from nexus_agent.shared.config import settings
+
+    if not settings.bus_publish_enabled:
+        return
+    global _bus
+    try:
+        from nexus_agent.bus.client import MessageBus
+
+        if _bus is None:
+            _bus = MessageBus()
+        for message in messages:
+            _bus.publish(settings.bus_stream, message)
+    except Exception:
+        logger.warning("could not publish run %s messages to the bus", run_id, exc_info=True)
 
 
 def _with_message_logging(node_fn):
@@ -292,21 +367,25 @@ def _with_message_logging(node_fn):
     """
 
     def wrapped(state: RunState) -> dict:
+        started = time.perf_counter()
         result = node_fn(state)
+        duration_ms = (time.perf_counter() - started) * 1000.0
         messages = result.get("history") if isinstance(result, dict) else None
         if messages and (state.get("image_uri") or state.get("expression_uri")):
             try:
                 import psycopg
 
                 from nexus_agent.shared.config import settings
+                from nexus_agent.shared.migrations import ensure_schema
 
+                ensure_schema(settings.postgres_dsn)
                 with psycopg.connect(settings.postgres_dsn, autocommit=True) as conn:
                     for message in messages:
                         conn.execute(
                             """
                             INSERT INTO message_log
-                                (run_id, task_id, from_agent, to_agent, verdict, confidence)
-                            VALUES (%s, %s, %s, %s, %s, %s)
+                                (run_id, task_id, from_agent, to_agent, verdict, confidence, duration_ms)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s)
                             """,
                             (
                                 message.run_id,
@@ -315,27 +394,41 @@ def _with_message_logging(node_fn):
                                 message.to_agent.value,
                                 message.payload.get("verdict"),
                                 message.confidence,
+                                duration_ms,
                             ),
                         )
             except Exception:
                 # best-effort dashboard substrate; never block the graph on it
                 logger.warning("could not write message_log for run %s", state["run_id"], exc_info=True)
+            _publish_to_bus(messages, state["run_id"])
         return result
 
     return wrapped
 
 
-def build_graph() -> StateGraph:
+def build_graph(governance=None) -> StateGraph:
+    """`governance` is where the kill switch is read and audit events go:
+    the process-wide in-memory store by default (no I/O, so the stub path
+    and fast tests stay infra-free), `PostgresGovernance` from
+    `compile_with_postgres`. Every node -- agents and terminals alike -- is
+    wrapped by `governance/guard.py::governed` (Art. X §4-5), inside the
+    message logging so a rejected output is never logged as sent.
+    """
+    from nexus_agent.governance.guard import governed
+
+    def agent_node(agent: AgentName, fn):
+        return _with_message_logging(governed(agent, fn, governance))
+
     graph = StateGraph(RunState)
-    graph.add_node("coordinator", _with_message_logging(coordinator_node))
-    graph.add_node("qc", _with_message_logging(qc_node))
-    graph.add_node("vision", _with_message_logging(vision_node))
-    graph.add_node("analyst", _with_message_logging(analyst_node))
-    graph.add_node("spatial", _with_message_logging(spatial_node))
-    graph.add_node("biology", _with_message_logging(biology_node))
-    graph.add_node("critic", _with_message_logging(critic_node))
-    graph.add_node("report", _report_node)
-    graph.add_node("human_review", _human_review_node)
+    graph.add_node("coordinator", agent_node(AgentName.COORDINATOR, coordinator_node))
+    graph.add_node("qc", agent_node(AgentName.QC, qc_node))
+    graph.add_node("vision", agent_node(AgentName.VISION, vision_node))
+    graph.add_node("analyst", agent_node(AgentName.ANALYST, analyst_node))
+    graph.add_node("spatial", agent_node(AgentName.SPATIAL, spatial_node))
+    graph.add_node("biology", agent_node(AgentName.BIOLOGY, biology_node))
+    graph.add_node("critic", agent_node(AgentName.CRITIC, critic_node))
+    graph.add_node("report", governed(AgentName.REPORT, _report_node, governance))
+    graph.add_node("human_review", governed(AgentName.HUMAN_REVIEW, _human_review_node, governance))
 
     graph.set_entry_point("coordinator")
     graph.add_conditional_edges(
@@ -377,7 +470,11 @@ def compile_with_memory() -> CompiledStateGraph:
 def compile_with_postgres(conn_string: str) -> Iterator[CompiledStateGraph]:
     """Compile against a real PostgresSaver. Runs `setup()` once per call;
     cheap/idempotent, fine for dev and test use.
+    The kill switch is read from Postgres too (`PostgresGovernance`), failing
+    closed: if it can't be read, the run halts.
     """
+    from nexus_agent.governance.kill_switch import PostgresGovernance
+
     with PostgresSaver.from_conn_string(conn_string) as checkpointer:
         checkpointer.setup()
-        yield build_graph().compile(checkpointer=checkpointer)
+        yield build_graph(PostgresGovernance(conn_string)).compile(checkpointer=checkpointer)

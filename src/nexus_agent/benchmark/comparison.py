@@ -60,7 +60,30 @@ def _merfish_map() -> dict[str, set[str]]:
     return out
 
 
-TYPE_LABEL_MAPS = {"merfish": _merfish_map(), "slideseqv2": SLIDESEQ_LABEL_MAP}
+# Bruker's curated CosMx 6K lymph node labels. APC, interferon-stimulated,
+# epithelial and "nonspecific" cells have no counterpart in the marker
+# list and are not scored.
+COSMX_LYMPH_NODE_LABEL_MAP = {
+    "B cell 1": {"B cell"},
+    "B cell 2": {"B cell"},
+    "B cell 3": {"B cell"},
+    "GC B cell": {"B cell"},
+    "CD4 T cell": {"T cell"},
+    "CD8 T cell": {"T cell"},
+    "NK cell": {"NK cell"},
+    "macrophage": {"Macrophage/monocyte"},
+    "fibroblast reticular cell 1": {"Fibroblast"},
+    "fibroblast reticular cell 2": {"Fibroblast"},
+    "pericyte": {"Pericyte", "Smooth muscle"},
+    "plasma cell": {"Plasma cell"},
+    "dendritic cells": {"Dendritic cell"},
+}
+
+TYPE_LABEL_MAPS = {
+    "merfish": _merfish_map(),
+    "slideseqv2": SLIDESEQ_LABEL_MAP,
+    "cosmx_human_lymph_node": COSMX_LYMPH_NODE_LABEL_MAP,
+}
 
 # Datasets from other platforms (`scripts/fetch_platform_datasets.py`).
 # `label`: a published per-cell label to score against, if any.
@@ -86,6 +109,10 @@ PLATFORM_DATASETS: dict[str, dict] = {
     "cytassist_ff_mouse_brain": {"platform": "Visium CytAssist FF", "tissue": "brain", "label": None},
     "visium_hd_mouse_brain": {"platform": "Visium HD (16 um)", "tissue": "brain", "label": None},
     "visium_hd_human_lung": {"platform": "Visium HD (16 um)", "tissue": "lung", "label": None},
+    # Bruker CosMx SMI, from its public bucket (AtoMx flat files).
+    "cosmx_human_lymph_node": {"platform": "CosMx 6K", "tissue": "lymph node", "label": "cell_type"},
+    "cosmx_human_frontal_cortex": {"platform": "CosMx 6K", "tissue": "brain", "label": None},
+    "cosmx_human_breast": {"platform": "CosMx WTx + protein", "tissue": "breast", "label": None},
 }
 SQUIDPY_PLATFORMS = {
     "merfish": "MERFISH",
@@ -293,7 +320,9 @@ def top_marker_overlap(adata, tissue: str | None, *, n_top: int = 10) -> list[st
     return [call.get(labels.get(cell)) for cell in adata.obs_names]
 
 
-def compare_cell_typing(name: str, data_dir: Path, *, max_cells: int, seed: int) -> dict:
+def compare_cell_typing(name: str, data_dir: Path, *, max_cells: int, seed: int, c2s: bool = False) -> dict:
+    """B: cell typing against published labels. `c2s` adds C2S-Scale
+    (`benchmark/c2s.py`, zero-shot, needs a GPU and its weights)."""
     from nexus_agent.analysis.annotation import annotate_cells
 
     spec = spec_for(name)
@@ -301,7 +330,7 @@ def compare_cell_typing(name: str, data_dir: Path, *, max_cells: int, seed: int)
     truth = adata.obs[spec["label"]].astype(str).to_numpy()
     label_map = TYPE_LABEL_MAPS.get(name) or {t: m for t in set(truth) if (m := allen_types(t))}
     nexus, _conf, _clusters, _r = annotate_cells(adata, spec["tissue"])
-    return {
+    result = {
         "dataset": name,
         "seed": seed,
         "methods": {
@@ -310,6 +339,21 @@ def compare_cell_typing(name: str, data_dir: Path, *, max_cells: int, seed: int)
             "agent_style_top_markers": _score(truth, top_marker_overlap(adata, spec["tissue"]), label_map),
         },
     }
+    if c2s:
+        import time
+        from collections import Counter
+
+        from nexus_agent.analysis.species import resolve_species
+        from nexus_agent.benchmark.c2s import c2s_cell_types
+
+        started = time.perf_counter()
+        called, answers = c2s_cell_types(adata, resolve_species(adata.var_names))
+        result["methods"]["c2s_scale_2b"] = {
+            **_score(truth, called, label_map),
+            "seconds": time.perf_counter() - started,
+            "top_answers": Counter(answers).most_common(15),
+        }
+    return result
 
 
 def annotation_calibration(name: str, data_dir: Path, *, max_cells: int, seed: int) -> dict:
@@ -531,10 +575,84 @@ def image_qc(name: str, data_dir: Path, repo_root: Path) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def end_to_end(name: str, data_dir: Path, *, max_cells: int, seed: int = 0, report_dir: Path | None = None) -> dict:
+NULL_KINDS = ("shuffle_coords", "permute_genes")
+
+# Tables a real-path run writes per-run rows to (dashboards, evidence,
+# review queue, provenance, data-catalog usage). A benchmark run is not real
+# work: left in the shared database its rows would show up in reviewers'
+# queue and skew the dashboards, so `end_to_end` deletes its own rows once
+# its report is saved (CLAUDE.md: tests must not leave rows behind either).
+# `governance_audit` is deliberately absent -- the audit trail is never cleaned.
+BENCHMARK_RUN_TABLES = ("message_log", "xai_evidence", "escalation_queue", "provenance_log", "run_data_usage")
+
+
+def delete_run_rows(run_id) -> dict[str, int]:
+    """Delete one benchmark run's rows from `BENCHMARK_RUN_TABLES`;
+    `{table: rows deleted}`. Best-effort: a failure is logged, not raised."""
+    import logging
+
+    import psycopg
+
+    from nexus_agent.shared.config import settings
+
+    deleted: dict[str, int] = {}
+    try:
+        with psycopg.connect(settings.postgres_dsn) as conn:
+            for table in BENCHMARK_RUN_TABLES:
+                deleted[table] = conn.execute(f"DELETE FROM {table} WHERE run_id = %s", (str(run_id),)).rowcount
+    except Exception:
+        logging.getLogger(__name__).warning("could not delete benchmark rows for run %s", run_id, exc_info=True)
+    return deleted
+
+
+def make_null(adata, kind: str, seed: int = 0):
+    """A copy of `adata` with the signal the agents report on destroyed.
+
+    `shuffle_coords` permutes cell positions (expression intact, so cell types
+    survive but spatial structure does not); `permute_genes` permutes each
+    gene's values across cells independently (marginals intact, co-expression
+    and hence cell types and niches gone)."""
+    import numpy as np
+    import scipy.sparse as sp
+
+    if kind not in NULL_KINDS:
+        raise ValueError(f"unknown null {kind!r}; expected one of {NULL_KINDS}")
+    rng = np.random.default_rng(seed)
+    out = adata.copy()
+    if kind == "shuffle_coords":
+        out.obsm["spatial"] = np.asarray(out.obsm["spatial"])[rng.permutation(out.n_obs)]
+    else:
+        dense = out.X.toarray() if sp.issparse(out.X) else np.array(out.X, copy=True)
+        for j in range(dense.shape[1]):
+            dense[:, j] = dense[rng.permutation(dense.shape[0]), j]
+        out.X = sp.csr_matrix(dense) if sp.issparse(adata.X) else dense
+        out.layers = {}
+        # Labels describe the real cells; under a null they would leak
+        # structure. Section keys stay: they say which slide a cell is on.
+        from nexus_agent.analysis.sections import SECTION_KEY_CANDIDATES
+
+        out.obs = out.obs[[c for c in out.obs.columns if c in SECTION_KEY_CANDIDATES]].copy()
+    out.uns["nexus_null"] = {"kind": kind, "seed": seed}
+    return out
+
+
+def end_to_end(
+    name: str,
+    data_dir: Path,
+    *,
+    max_cells: int,
+    seed: int = 0,
+    report_dir: Path | None = None,
+    null: str | None = None,
+    keep_db_rows: bool = False,
+) -> dict:
     """The full agent graph on one dataset (needs Postgres, MinIO, network).
     With `report_dir`, the run's report (Markdown, map, tables, HTML) is
-    saved to `report_dir/<dataset>/` (`report/export.py::save_report`)."""
+    saved to `report_dir/<dataset>/` (`report/export.py::save_report`).
+    With `null` (one of `NULL_KINDS`), the data are first destroyed by
+    `make_null`, to measure whether Critic stops a run with nothing in it.
+    The run's rows in the shared database are deleted after the report is
+    saved (`delete_run_rows`) unless `keep_db_rows`."""
     import uuid
 
     from nexus_agent.agents.common import latest_message_from
@@ -547,6 +665,8 @@ def end_to_end(name: str, data_dir: Path, *, max_cells: int, seed: int = 0, repo
     full_n = int(ad_n_obs(data_dir / f"{name}.h5ad"))
     if adata.n_obs < full_n:
         adata.uns["nexus_subsample"] = {"from": full_n, "to": int(adata.n_obs), "seed": seed}
+    if null is not None:
+        adata = make_null(adata, null, seed)
     run_id = uuid.uuid4()
     expression_uri = put_anndata(f"benchmark/{run_id}/expression.h5ad", adata)
     started = time.time()
@@ -576,7 +696,11 @@ def end_to_end(name: str, data_dir: Path, *, max_cells: int, seed: int = 0, repo
     if report_dir is not None:
         from nexus_agent.report.export import save_report
 
-        report_path = str(save_report(result, Path(report_dir) / name))
+        report_path = str(save_report(result, Path(report_dir) / (name if null is None else f"{name}__{null}")))
+    db_rows_deleted = None if keep_db_rows else delete_run_rows(run_id)
+    critic_verdicts = [
+        (m.payload.get("verdict"), m.to_agent.value) for m in result["history"] if m.from_agent == AgentName.CRITIC
+    ]
     spatial = latest_message_from(result, AgentName.SPATIAL)
     biology = latest_message_from(result, AgentName.BIOLOGY)
     analyst = latest_message_from(result, AgentName.ANALYST)
@@ -590,6 +714,7 @@ def end_to_end(name: str, data_dir: Path, *, max_cells: int, seed: int = 0, repo
     niches = analysis.get("niches", [])
     return {
         "dataset": name,
+        "null": null,
         "platform": spec.get("platform"),
         "tissue": spec.get("tissue"),
         "n_cells": int(adata.n_obs),
@@ -610,6 +735,10 @@ def end_to_end(name: str, data_dir: Path, *, max_cells: int, seed: int = 0, repo
         "qc_verdict": result.get("qc_verdict"),
         "qc_reasons": qc.payload.get("reasoning") if qc else None,
         "agent_path": [m.from_agent.value for m in result["history"]],
+        "critic_verdicts": [v for v, _ in critic_verdicts],
+        "vetoed_agents": [to for v, to in critic_verdicts if v == "veto"],
+        "withheld": sorted((critic.payload.get("withheld") or {}) if critic else {}),
+        "expression_structure": (annotation.get("expression_structure") or {}).get("structured"),
         "seconds": round(seconds, 1),
         "confidence": {
             m.from_agent.value: round(m.confidence, 3)
@@ -627,6 +756,8 @@ def end_to_end(name: str, data_dir: Path, *, max_cells: int, seed: int = 0, repo
         else [],
         "report_chars": len(result.get("report_html") or ""),
         "report_path": report_path,
+        "run_id": str(run_id),
+        "db_rows_deleted": db_rows_deleted,
     }
 
 

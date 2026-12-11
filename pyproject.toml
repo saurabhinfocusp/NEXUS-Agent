@@ -63,6 +63,9 @@ dependencies = [
     # detection. Already a transitive dependency of scanpy; explicit since
     # it's imported directly.
     "networkx>=3.0",
+    # OIDC sign-in (iam/oidc.py): verifies identity-provider JWTs against
+    # the provider's published keys.
+    "PyJWT[crypto]>=2.8",
 ]
 
 [project.optional-dependencies]

@@ -70,9 +70,23 @@ N_BOOTSTRAP = 50
 UNASSIGNED = "Unassigned"
 
 
+MARKER_CATALOG_NAME = "nexus/cell_markers"
+
+
 @lru_cache(maxsize=1)
-def _database() -> dict:
+def builtin_marker_database() -> dict:
+    """The marker database shipped with the code (`cell_markers.json`)."""
     return json.loads(_MARKERS_PATH.read_text())
+
+
+def _database() -> dict:
+    """The marker database: the pinned catalog snapshot when
+    `data_catalog_mode` provides one (`data/catalog.py`, recorded against
+    the run), else the built-in file."""
+    from nexus_agent.data import catalog
+
+    pinned = catalog.pinned(catalog.MARKER_SET, MARKER_CATALOG_NAME)
+    return pinned if pinned is not None else builtin_marker_database()
 
 
 def normalize_tissue(tissue: str | None) -> str | None:

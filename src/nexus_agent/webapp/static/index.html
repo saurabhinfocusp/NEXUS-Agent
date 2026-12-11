@@ -35,49 +35,134 @@
       <div class="card-head">
         <h2>Submit a sample</h2>
       </div>
-      <p class="subtitle">Submitting doesn't block on a previous run — start as many as you like;
-        each is tracked independently below. Upload a histology/multiplex image and its matching spatial expression
-        data — <code>.h5ad</code>, <code>.loom</code>, a 10x Genomics <code>.h5</code> feature-barcode
-        matrix, a zipped/tarred 10x mtx bundle, or <code>matrix.mtx</code> + <code>barcodes.tsv</code>
-        + <code>features.tsv</code> selected together (multi-select, no zipping needed). Either file
-        can also be plain-gzipped (e.g. <code>image.tiff.gz</code>, <code>expression.h5ad.gz</code>) —
-        it's decompressed automatically. Seurat/SingleCellExperiment <code>.rds</code> files aren't
-        read directly — convert to <code>.h5ad</code> first (e.g. <code>SeuratDisk</code> or
-        <code>sceasy::convertFormat</code>). A 10x Genomics Loupe <code>.cloupe</code> file can't be
-        read at all (no reader exists outside Loupe Browser itself) — upload the
-        <code>*_feature_bc_matrix.h5</code> or mtx bundle it was generated from instead. Real
-        CellPose+VGG16 inference can take several minutes on
-        CPU — this page polls in the background, no need to keep it in the foreground.</p>
+      <p class="subtitle">Only expression data is required. Each submission runs independently and is
+        tracked below; you can submit another while one is running.</p>
 
-      <form id="upload-form">
-        <div class="field">
-          <label for="sample_id">Sample ID</label>
-          <input type="text" id="sample_id" name="sample_id" required value="sample-1">
-        </div>
-        <div class="field">
-          <label for="tissue">Tissue (optional)</label>
-          <input type="text" id="tissue" name="tissue" list="tissue-options" placeholder="e.g. brain, liver, lymph node, tumor">
-          <datalist id="tissue-options">
-            <option value="brain"><option value="blood"><option value="lymph node"><option value="liver">
-            <option value="skin"><option value="breast"><option value="lung"><option value="intestine">
-            <option value="kidney"><option value="tumor">
-          </datalist>
-        </div>
-
+      <form id="upload-form" novalidate>
         <div class="form-row">
           <div class="field">
-            <span id="image-label" class="field-label">Image file (PNG / JPEG / TIFF, optionally .gz)</span>
-            <input type="file" id="image" name="image" class="dropzone-input visually-hidden" accept=".png,.jpg,.jpeg,.tif,.tiff,.gz" required aria-describedby="image-label">
-            <label class="dropzone" id="image-drop" for="image">Click or drop image file here</label>
+            <label for="sample_id">Sample ID</label>
+            <input type="text" id="sample_id" name="sample_id" required value="sample-1" autocomplete="off">
+            <span class="field-hint">Filled in from the expression file name until you edit it.</span>
           </div>
           <div class="field">
-            <span id="expression-label" class="field-label">Expression file(s) — single file, or select matrix.mtx + barcodes.tsv + features.tsv together</span>
-            <input type="file" id="expression" name="expression" class="dropzone-input visually-hidden" accept=".h5ad,.loom,.h5,.zip,.tar,.tar.gz,.tgz,.mtx,.gz,.tsv" multiple required aria-describedby="expression-label">
-            <label class="dropzone" id="expression-drop" for="expression">Click or drop expression file(s) here</label>
+            <label for="tissue">Tissue (optional)</label>
+            <input type="text" id="tissue" name="tissue" list="tissue-options" placeholder="e.g. brain, liver, lymph node, tumor">
+            <datalist id="tissue-options">
+              <option value="brain"><option value="blood"><option value="lymph node"><option value="liver">
+              <option value="skin"><option value="breast"><option value="lung"><option value="intestine">
+              <option value="kidney"><option value="tumor">
+            </datalist>
+            <span class="field-hint">Narrows the candidate cell types and enables the plausibility check.</span>
           </div>
         </div>
 
-        <button type="submit" class="primary" id="submit-btn">Run pipeline</button>
+        <fieldset class="upload-group">
+          <legend>1. Expression data <span class="required-tag">required</span></legend>
+          <input type="file" id="expression" name="expression" class="dropzone-input visually-hidden"
+                 accept=".h5ad,.loom,.h5,.zip,.tar,.tar.gz,.tgz,.mtx,.gz,.tsv,.csv,.parquet" multiple aria-describedby="expression-hint">
+          <label class="dropzone" id="expression-drop" for="expression" data-kind="expression">
+            <span class="dropzone-title">Drop expression file(s) here, or click to choose</span>
+            <span class="dropzone-sub">.h5ad · .loom · 10x .h5 · 10x mtx bundle · CosMx, Xenium or MERSCOPE export (.zip/.tar.gz, or the files together)</span>
+          </label>
+          <ul class="file-list" id="expression-files" aria-live="polite"></ul>
+          <span class="field-hint" id="expression-hint">For a 10x mtx bundle, select <code>matrix.mtx</code>,
+            <code>barcodes.tsv</code> and <code>features.tsv</code> together; for a CosMx export,
+            its <code>*_exprMat_file.csv</code>, <code>*_metadata_file.csv</code> and
+            <code>*_fov_positions_file.csv</code>; for Xenium, <code>cell_feature_matrix.h5</code> +
+            <code>cells.csv.gz</code>; for MERSCOPE, <code>cell_by_gene.csv</code> + <code>cell_metadata.csv</code>.</span>
+        </fieldset>
+
+        <fieldset class="upload-group">
+          <legend>2. Tissue image <span class="optional-tag">optional</span></legend>
+          <input type="file" id="image" name="image" class="dropzone-input visually-hidden"
+                 accept=".png,.jpg,.jpeg,.tif,.tiff,.gz" aria-describedby="image-hint">
+          <label class="dropzone" id="image-drop" for="image" data-kind="image">
+            <span class="dropzone-title">Drop an image here, or click to choose</span>
+            <span class="dropzone-sub">PNG · JPEG · TIFF</span>
+          </label>
+          <ul class="file-list" id="image-files" aria-live="polite"></ul>
+          <span class="field-hint" id="image-hint">Adds cell segmentation and morphology. The image's cells must
+            match the expression rows; its fusion model is untrained, so those claims stay provisional.
+            Real image inference takes several minutes on CPU.</span>
+        </fieldset>
+
+        <fieldset class="upload-group">
+          <legend>3. Labelled reference <span class="optional-tag">optional</span></legend>
+          <input type="file" id="reference" name="reference" class="dropzone-input visually-hidden"
+                 accept=".h5ad,.loom,.gz" multiple aria-describedby="reference-hint">
+          <label class="dropzone" id="reference-drop" for="reference" data-kind="reference">
+            <span class="dropzone-title">Drop a labelled single-cell reference here, or click to choose</span>
+            <span class="dropzone-sub">.h5ad or .loom with a cell-type column</span>
+          </label>
+          <ul class="file-list" id="reference-files" aria-live="polite"></ul>
+          <span class="field-hint" id="reference-hint">Types cells against the reference instead of marker lists:
+            label transfer for single-cell data, deconvolution into cell-type proportions for spot data
+            (Visium). Used only without an image.</span>
+          <div class="form-row reference-options">
+            <div class="field">
+              <label for="reference_label_key">Label column</label>
+              <input type="text" id="reference_label_key" placeholder="detect (e.g. cell_type, subclass)" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="resolution">One row of the sample is</label>
+              <select id="resolution">
+                <option value="">detect from the data</option>
+                <option value="cell">a cell</option>
+                <option value="spot">a spot or bin (several cells)</option>
+              </select>
+            </div>
+          </div>
+        </fieldset>
+
+        <fieldset class="upload-group">
+          <legend>4. Analyses</legend>
+          <p class="field-hint">Cell typing always runs. These add to it:</p>
+          <label class="check"><input type="checkbox" id="run_spatial_analysis"> Spatial niches, neighbourhood enrichment and spatially variable genes</label>
+          <label class="check"><input type="checkbox" id="run_enrichment_analysis"> Pathway enrichment of the marker genes</label>
+          <div class="field">
+            <label for="question">Question (optional)</label>
+            <textarea id="question" rows="2" placeholder="e.g. Which immune cells sit next to the tumour?"></textarea>
+            <span class="field-hint">Read only when the server's language intake is enabled; it can switch on the
+              analyses above, and the report lists any part it can't answer.</span>
+          </div>
+        </fieldset>
+
+        <details class="formats">
+          <summary>Supported formats and conversions</summary>
+          <ul>
+            <li>Expression: <code>.h5ad</code>, <code>.loom</code>, a 10x Genomics <code>.h5</code> feature-barcode
+              matrix, a zipped or tarred 10x mtx bundle, or <code>matrix.mtx</code> + <code>barcodes.tsv</code> +
+              <code>features.tsv</code> selected together.</li>
+            <li>Bruker CosMx SMI: the AtoMx flat files (<code>*_exprMat_file.csv</code>,
+              <code>*_metadata_file.csv</code>, <code>*_fov_positions_file.csv</code>, gzipped or not) selected
+              together or zipped. Negative-probe and other control columns are dropped and kept as per-cell QC
+              counts; coordinates are converted to microns.</li>
+            <li>10x Genomics Xenium: <code>cell_feature_matrix.h5</code> + <code>cells.csv.gz</code> (or
+              <code>cells.parquet</code>) from the output folder, selected together or zipped (the whole output
+              folder zipped also works). Control probes and codewords are dropped.</li>
+            <li>Vizgen MERSCOPE: <code>cell_by_gene.csv</code> + <code>cell_metadata.csv</code>, selected together
+              or zipped. <code>Blank-*</code> barcodes are dropped and kept as a per-cell QC count.</li>
+            <li>Any single file can be gzipped (<code>expression.h5ad.gz</code>, <code>image.tiff.gz</code>);
+              it is decompressed on the server.</li>
+            <li>Seurat/SingleCellExperiment <code>.rds</code>: convert to <code>.h5ad</code> first
+              (<code>SeuratDisk</code> or <code>sceasy::convertFormat</code>).</li>
+            <li>Loupe <code>.cloupe</code> can't be read outside Loupe Browser: upload the
+              <code>*_feature_bc_matrix.h5</code> or mtx bundle it was made from.</li>
+            <li>Spatial coordinates are read from <code>obsm["spatial"]</code>; without them, niche analysis is skipped.</li>
+          </ul>
+        </details>
+
+        <div class="form-error" id="form-error" role="alert" hidden></div>
+        <div class="upload-progress" id="upload-progress" hidden>
+          <div class="progress-bar"><span id="upload-progress-fill"></span></div>
+          <span id="upload-progress-text" aria-live="polite"></span>
+        </div>
+        <div class="submit-row">
+          <button type="submit" class="primary" id="submit-btn">Run pipeline</button>
+          <button type="button" class="ghost" id="cancel-upload-btn" hidden>Cancel upload</button>
+          <span class="field-hint" id="submit-summary"></span>
+        </div>
         <div class="error-banner" id="submit-error" role="alert" hidden></div>
       </form>
     </div>

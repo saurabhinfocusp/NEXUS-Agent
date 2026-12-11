@@ -20,20 +20,28 @@ import psycopg
 from psycopg.rows import dict_row
 from pydantic import BaseModel
 
-RunStatus = Literal["pending", "running", "done", "failed"]
+def _connect(dsn: str, **kwargs):
+    from nexus_agent.shared.migrations import ensure_schema
+
+    ensure_schema(dsn)
+    return psycopg.connect(dsn, autocommit=True, **kwargs)
+
+
+RunStatus = Literal["pending", "running", "done", "failed", "halted"]
 
 
 class PipelineRun(BaseModel):
     run_id: uuid.UUID
     task_id: uuid.UUID
     sample_id: str
-    image_uri: str
+    image_uri: str | None = None  # None for an expression-only run
     expression_uri: str
     status: RunStatus
     verdict: str | None = None
     claims: list[dict[str, Any]] | None = None
     report_html: str | None = None
     error: str | None = None
+    submitted_by: str | None = None
     created_at: datetime
     completed_at: datetime | None = None
 
@@ -44,23 +52,34 @@ def create_run(
     run_id: uuid.UUID,
     task_id: uuid.UUID,
     sample_id: str,
-    image_uri: str,
+    image_uri: str | None,
     expression_uri: str,
+    params: dict[str, Any] | None = None,
+    submitted_by: str | None = None,
 ) -> None:
-    with psycopg.connect(dsn, autocommit=True) as conn:
+    """Record a submission as `pending`. `params` (the opt-in flags, question,
+    tissue) is what a queue worker (`jobs/queue.py`) runs it with."""
+    with _connect(dsn) as conn:
         conn.execute(
             """
             INSERT INTO pipeline_runs
-                (run_id, task_id, sample_id, image_uri, expression_uri, status)
-            VALUES (%s, %s, %s, %s, %s, 'pending')
+                (run_id, task_id, sample_id, image_uri, expression_uri, status, params, submitted_by)
+            VALUES (%s, %s, %s, %s, %s, 'pending', %s, %s)
             """,
-            (run_id, task_id, sample_id, image_uri, expression_uri),
+            (run_id, task_id, sample_id, image_uri, expression_uri, json.dumps(params or {}), submitted_by),
         )
 
 
 def mark_running(dsn: str, run_id: uuid.UUID) -> None:
-    with psycopg.connect(dsn, autocommit=True) as conn:
-        conn.execute("UPDATE pipeline_runs SET status = 'running' WHERE run_id = %s", (run_id,))
+    with _connect(dsn) as conn:
+        conn.execute(
+            """
+            UPDATE pipeline_runs
+            SET status = 'running', started_at = coalesce(started_at, now()), heartbeat_at = now()
+            WHERE run_id = %s
+            """,
+            (run_id,),
+        )
 
 
 def mark_done(
@@ -71,7 +90,7 @@ def mark_done(
     claims: list[dict[str, Any]],
     report_html: str | None,
 ) -> None:
-    with psycopg.connect(dsn, autocommit=True) as conn:
+    with _connect(dsn) as conn:
         conn.execute(
             """
             UPDATE pipeline_runs
@@ -84,7 +103,7 @@ def mark_done(
 
 
 def mark_failed(dsn: str, run_id: uuid.UUID, error: str) -> None:
-    with psycopg.connect(dsn, autocommit=True) as conn:
+    with _connect(dsn) as conn:
         conn.execute(
             """
             UPDATE pipeline_runs
@@ -95,7 +114,20 @@ def mark_failed(dsn: str, run_id: uuid.UUID, error: str) -> None:
         )
 
 
+def mark_halted(dsn: str, run_id: uuid.UUID, reason: str) -> None:
+    """The kill switch stopped the run (`governance/kill_switch.py`)."""
+    with _connect(dsn) as conn:
+        conn.execute(
+            """
+            UPDATE pipeline_runs
+            SET status = 'halted', error = %s, completed_at = now()
+            WHERE run_id = %s
+            """,
+            (reason, run_id),
+        )
+
+
 def fetch_run(dsn: str, run_id: uuid.UUID) -> PipelineRun | None:
-    with psycopg.connect(dsn, autocommit=True, row_factory=dict_row) as conn:
+    with _connect(dsn, row_factory=dict_row) as conn:
         row = conn.execute("SELECT * FROM pipeline_runs WHERE run_id = %s", (run_id,)).fetchone()
     return PipelineRun.model_validate(row) if row is not None else None

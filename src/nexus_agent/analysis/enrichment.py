@@ -58,13 +58,29 @@ def libraries_for(species: Species) -> list[str]:
     return LIBRARIES["mouse" if species == "mouse" else "human"]
 
 
+def catalog_name(name: str, organism: str) -> str:
+    """The library's name in the data catalog (`data/catalog.py`)."""
+    return f"enrichr/{organism}/{name}"
+
+
 @lru_cache(maxsize=16)
-def fetch_library(name: str, organism: str) -> dict[str, tuple[str, ...]]:
-    """`{term: genes}` for one Enrichr library. Network on first call per
-    process; raises on failure (callers record it and move on)."""
+def fetch_live_library(name: str, organism: str) -> dict[str, list[str]]:
+    """The raw `{term: genes}` from Enrichr. Network on first call per
+    process."""
     import gseapy as gp
 
-    library = gp.get_library(name=name, organism=organism)
+    return {term: list(genes) for term, genes in gp.get_library(name=name, organism=organism).items()}
+
+
+def fetch_library(name: str, organism: str) -> dict[str, tuple[str, ...]]:
+    """`{term: genes}` for one Enrichr library: the pinned catalog snapshot
+    when `data_catalog_mode` provides one, else a live fetch. Raises on
+    failure (callers record it and move on)."""
+    from nexus_agent.data import catalog
+
+    library = catalog.pinned(catalog.GENE_SET_LIBRARY, catalog_name(name, organism))
+    if library is None:
+        library = fetch_live_library(name, organism)
     return {term: tuple(symbol_key(g) for g in genes) for term, genes in library.items()}
 
 

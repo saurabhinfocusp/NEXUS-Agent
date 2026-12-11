@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import Literal
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -31,6 +32,14 @@ class Settings(BaseSettings):
     s3_access_key: str = "nexus"
     s3_secret_key: str = "nexus_dev_password"
     s3_bucket: str = "nexus-agent"
+
+    # Chunked webapp uploads (webapp/chunked.py): where partial uploads are
+    # assembled (needs room for the largest file being uploaded; a partial
+    # upload survives a server restart there), how long an unfinished one
+    # is kept, and the largest file accepted.
+    upload_staging_dir: str | None = None  # None: <system temp>/nexus-uploads
+    upload_staging_max_age_hours: float = 24.0
+    max_upload_bytes: int = 100 * 1024**3
 
     # Torch/CellPose device for Vision's real inference path (Art. XII §2).
     # Defaults to "cpu" so a plain `environment.yml` install (CPU-only torch
@@ -62,6 +71,68 @@ class Settings(BaseSettings):
     llm_intake_enabled: bool = False
     llm_narrative_enabled: bool = False
     llm_model: str = "claude-opus-5-5"
+
+    # Governance (`nexus_agent/governance/`, Art. X §4-5). NEXUS_KILL_SWITCH
+    # halts every run in this process at its next agent step, no database
+    # needed. GOVERNANCE_ADMIN_TOKEN enables the webapp's kill-switch
+    # endpoints (disabled while unset). GOVERNANCE_ALLOWED_BUCKETS, a JSON
+    # list, restricts the buckets a run's data URIs may name; empty means
+    # any well-formed s3:// URI.
+    nexus_kill_switch: bool = False
+    # Per-agent data access (`governance/data_access.py`). Storage scopes are
+    # enforced inside every agent step by default. AGENT_DB_ROLES makes each
+    # agent's Postgres connections run as its own role -- provision the
+    # roles first: `python -m nexus_agent.governance provision-db-roles`.
+    enforce_agent_storage_scopes: bool = True
+    agent_db_roles: bool = False
+    agent_db_role_prefix: str = "nexus_agent_"
+    governance_admin_token: SecretStr | None = None
+    governance_allowed_buckets: list[str] = []
+
+    # IAM (`nexus_agent/iam/`). "off" (local development): the API is open
+    # and every request acts as an admin, with a startup warning. "token":
+    # every API request needs `Authorization: Bearer <token>` of an active
+    # principal (`python -m nexus_agent.iam create ...`) with the right role.
+    auth_mode: Literal["off", "token", "oidc"] = "off"
+    # Issued API tokens expire after this many days (`--expires-days` per token).
+    api_token_default_days: int = 90
+    api_token_max_days: int = 365
+    # AUTH_MODE=oidc (`iam/oidc.py`): the identity provider's issuer URL and
+    # this API's audience (client id); the JWKS URL is discovered unless set.
+    # Roles come from OIDC_ROLES_CLAIM (dotted path), mapped through
+    # OIDC_ROLE_MAP, a JSON object {"provider-group": "reviewer", ...}.
+    oidc_issuer: str | None = None
+    oidc_audience: str | None = None
+    oidc_jwks_url: str | None = None
+    oidc_roles_claim: str = "roles"
+    oidc_name_claim: str = "preferred_username"
+    oidc_role_map: dict[str, str] = {}
+    oidc_algorithms: list[str] = ["RS256", "ES256"]
+    # HMAC secret for signing Redis-bus messages per agent (bus/client.py).
+    bus_signing_secret: SecretStr | None = None
+    # Mirror every real-path graph message onto this Redis stream as an
+    # outbound event feed (graph/build.py::_publish_to_bus). Off by default.
+    bus_publish_enabled: bool = False
+    bus_stream: str = "nexus.messages"
+    bus_stream_maxlen: int = 100_000
+
+    # Run execution (`nexus_agent/jobs/`). "inprocess": the webapp runs each
+    # submission itself, at most `max_concurrent_runs` at a time. "queue":
+    # the webapp only records the run; `python -m nexus_agent.jobs.worker`
+    # processes (any number, on any machine) claim and execute them.
+    run_executor: Literal["inprocess", "queue"] = "inprocess"
+    max_concurrent_runs: int = 2
+    # A running run whose heartbeat is older than this is presumed dead
+    # (process killed/restarted): requeued up to `max_run_attempts`, else failed.
+    run_heartbeat_timeout_seconds: int = 300
+    max_run_attempts: int = 2
+
+    # Unified data (`data/catalog.py`). "off": external reference data
+    # (Enrichr gene-set libraries, OmniPath ligand-receptor pairs) is fetched
+    # live, as before. "prefer": the latest catalog snapshot is used when
+    # there is one, else a live fetch (logged). "required": only catalog
+    # snapshots; a missing one is an error the agent records.
+    data_catalog_mode: Literal["off", "prefer", "required"] = "off"
 
     @property
     def postgres_dsn(self) -> str:

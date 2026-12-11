@@ -73,6 +73,11 @@ def _segment_and_embed(image_uri: str) -> tuple[list[VisionCellRecord], dict[str
     if not cell_infos:
         return [], {}, 0.05, [f"CellPose found no cells in {image_uri}"]
 
+    # Segmentation and embedding are each minutes on CPU: honour a kill
+    # switch engaged in between instead of embedding anyway.
+    from nexus_agent.governance.guard import raise_if_halted
+
+    raise_if_halted()
     embedder = get_embedder()
     embeddings = embedder.embed_patches([crop_patch(image, info["bbox"]) for info in cell_infos])
     records = [

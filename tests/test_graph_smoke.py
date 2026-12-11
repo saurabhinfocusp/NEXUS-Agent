@@ -177,7 +177,7 @@ def test_qc_pass_routes_to_analyst_then_flows_through_unchanged(monkeypatch):
         obs=pd.DataFrame(index=[f"cell_{i}" for i in range(4)]),
     )
     monkeypatch.setattr("nexus_agent.data.object_store.get_anndata", lambda uri: adata)
-    monkeypatch.setattr("nexus_agent.data.object_store.put_bytes", lambda key, data: "s3://fake/qc_plot.png")
+    monkeypatch.setattr("nexus_agent.data.object_store.put_bytes", lambda key, data: f"s3://fake/{key}")
 
     graph = compile_with_memory()
     run_id = uuid.uuid4()
@@ -222,7 +222,7 @@ def test_run_spatial_analysis_flag_routes_analyst_through_spatial_before_critic(
 
     adata = _spatially_structured_adata()
     monkeypatch.setattr("nexus_agent.data.object_store.get_anndata", lambda uri: adata)
-    monkeypatch.setattr("nexus_agent.data.object_store.put_bytes", lambda key, data: "s3://fake/qc_plot.png")
+    monkeypatch.setattr("nexus_agent.data.object_store.put_bytes", lambda key, data: f"s3://fake/{key}")
 
     graph = compile_with_memory()
     run_id = uuid.uuid4()
@@ -291,7 +291,7 @@ def test_run_enrichment_analysis_flag_routes_analyst_through_biology_before_crit
         var=pd.DataFrame(index=[f"GENE{i}" for i in range(20)]),
     )
     monkeypatch.setattr("nexus_agent.data.object_store.get_anndata", lambda uri: adata)
-    monkeypatch.setattr("nexus_agent.data.object_store.put_bytes", lambda key, data: "s3://fake/qc_plot.png")
+    monkeypatch.setattr("nexus_agent.data.object_store.put_bytes", lambda key, data: f"s3://fake/{key}")
     _patch_biology_network_backends(monkeypatch)
 
     graph = compile_with_memory()
@@ -335,7 +335,7 @@ def test_both_spatial_and_enrichment_flags_chain_analyst_spatial_biology_critic(
 
     adata = _spatially_structured_adata()
     monkeypatch.setattr("nexus_agent.data.object_store.get_anndata", lambda uri: adata)
-    monkeypatch.setattr("nexus_agent.data.object_store.put_bytes", lambda key, data: "s3://fake/qc_plot.png")
+    monkeypatch.setattr("nexus_agent.data.object_store.put_bytes", lambda key, data: f"s3://fake/{key}")
     _patch_biology_network_backends(monkeypatch)
 
     graph = compile_with_memory()

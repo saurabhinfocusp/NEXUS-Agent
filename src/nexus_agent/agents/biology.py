@@ -92,19 +92,26 @@ def _marker_groups(state: RunState, adata, tissue: str | None) -> tuple[dict[str
     from nexus_agent.agents.common import latest_message_from
 
     spatial = latest_message_from(state, AgentName.SPATIAL)
+    reasoning: list[str] = []
     if spatial is not None and spatial.payload.get("analysis", {}).get("niches"):
-        niches = spatial.payload["analysis"]["niches"]
-        return {n["niche"]: n.get("markers", []) for n in niches}, "spatial niches", []
+        if spatial.payload["analysis"].get("spatially_structured") is False:
+            # Niches that failed the shuffled-coordinate control are withheld
+            # from the report (agents/common.py::structure_withheld); pathways
+            # are tested on expression clusters instead, which stay valid.
+            reasoning.append("niches failed the spatial-structure test; enrichment tested on expression clusters")
+        else:
+            niches = spatial.payload["analysis"]["niches"]
+            return {n["niche"]: n.get("markers", []) for n in niches}, "spatial niches", []
 
     analyst = latest_message_from(state, AgentName.ANALYST)
     if analyst is not None and analyst.payload.get("annotation", {}).get("clusters"):
         clusters = analyst.payload["annotation"]["clusters"]
-        return {c["cluster"]: c.get("markers", []) for c in clusters}, "expression clusters", []
+        return {c["cluster"]: c.get("markers", []) for c in clusters}, "expression clusters", reasoning
 
     from nexus_agent.analysis.annotation import annotate_cells
 
-    _types, _conf, clusters, reasoning = annotate_cells(adata, tissue)
-    return {c["cluster"]: c.get("markers", []) for c in clusters}, "expression clusters", reasoning
+    _types, _conf, clusters, cluster_reasoning = annotate_cells(adata, tissue)
+    return {c["cluster"]: c.get("markers", []) for c in clusters}, "expression clusters", reasoning + cluster_reasoning
 
 
 def _stable(markers: list[dict]) -> list[dict]:

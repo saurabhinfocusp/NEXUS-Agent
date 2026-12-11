@@ -84,3 +84,40 @@ def evidence_claim_id(agent: AgentName, raw_claim_id: str) -> str:
     alone, so without the prefix one agent's bundle would shadow the other's.
     """
     return raw_claim_id if agent == AgentName.ANALYST else f"{agent.value}:{raw_claim_id}"
+
+
+def structure_withheld(state: RunState) -> dict[str, str]:
+    """`{agent value: reason}` for claim producers whose claims a failed null
+    test withholds from the report. Computed from the producers' own
+    payloads, so Critic (which gates on it) and the report (which omits on
+    it) always agree.
+
+    - No expression structure (`analysis/structure.py`: the leading
+      principal component is no larger than under per-gene permutation):
+      every expression-derived claim -- Analyst's, Spatial's and Biology's.
+    - No spatial structure (niches no more coherent than on shuffled
+      coordinates, `analysis/spatial_domains.py`): Spatial's claims, and
+      Biology's if its groups were Spatial's niches.
+    A test that could not run (None) withholds nothing.
+    """
+    withheld: dict[str, str] = {}
+    analyst = latest_message_from(state, AgentName.ANALYST)
+    structure = ((analyst.payload.get("annotation") or {}).get("expression_structure") or {}) if analyst else {}
+    if structure.get("structured") is False:
+        reason = (
+            "no expression structure: the leading principal component is no larger than after permuting each "
+            f"gene across cells (parallel analysis, p = {structure.get('p_value', float('nan')):.2f})"
+        )
+        for agent in (AgentName.ANALYST, AgentName.SPATIAL, AgentName.BIOLOGY):
+            if latest_message_from(state, agent) is not None:
+                withheld[agent.value] = reason
+        return withheld
+    spatial = latest_message_from(state, AgentName.SPATIAL)
+    if spatial is not None and (spatial.payload.get("analysis") or {}).get("spatially_structured") is False:
+        withheld[AgentName.SPATIAL.value] = (
+            "no spatial structure: niches are no more coherent than on shuffled coordinates"
+        )
+        biology = latest_message_from(state, AgentName.BIOLOGY)
+        if biology is not None and (biology.payload.get("analysis") or {}).get("source") == "spatial niches":
+            withheld[AgentName.BIOLOGY.value] = "pathways of niches that failed the spatial-structure test"
+    return withheld

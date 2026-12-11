@@ -47,14 +47,17 @@ uvicorn nexus_agent.review.api:app --reload
 # labels, beside the previous method (no infra or network needed)
 python scripts/run_benchmark.py --output examples_out/benchmark.json
 
-# Download 8 more public datasets (Allen MERFISH, Xenium, Visium, Targeted
-# Visium; no account needed) into data/anndata/, then compare the system
+# Download more public datasets (Allen MERFISH, Xenium, Visium, Targeted
+# Visium, CosMx; no account needed) into data/anndata/, then compare the system
 # against baselines on all of them (A-C need no infra; --end-to-end needs
 # docker compose and takes ~5 min per dataset)
 python scripts/fetch_platform_datasets.py
 python scripts/run_comparison.py --platforms --end-to-end --output examples_out/comparison.json
 # (--end-to-end also saves each run's report.md + map + CSVs + HTML to
-# examples_out/reports/<dataset>/ via report/export.py::save_report)
+# examples_out/reports/<dataset>/ via report/export.py::save_report, then
+# deletes that run's rows from the shared Postgres -- message_log,
+# xai_evidence, escalation_queue, ... (comparison.py::BENCHMARK_RUN_TABLES;
+# never governance_audit) -- unless --keep-db-rows)
 
 # Reference-based cell typing (label transfer, deconvolution) against
 # published labels and pseudo-spots; --scvi adds scANVI and Stereoscope
@@ -69,7 +72,11 @@ python scripts/plot_calibration.py --output examples_out/calibration.png
 python scripts/download_hest_sample.py TENX95
 ```
 
-There is no CLI and no lint/format tooling configured — the graph is
+There is no CLI (apart from operator commands: `python -m
+nexus_agent.governance` for the kill switch, `python -m nexus_agent.iam` for
+principals/tokens, `python -m nexus_agent.jobs.worker` for queue workers,
+`scripts/snapshot_reference_data.py` for the data catalog) and no
+lint/format tooling configured — the graph is
 invoked directly from Python (see README.md's "Running a task") or through
 the webapp's HTTP surface.
 
@@ -123,14 +130,29 @@ from agent code alone:
   default off); Spatial's edge goes to Biology or Critic the same way.
 - Critic's edge is the only path from a claim producer to a terminal node:
   `pass` → `report`, `escalate` → `human_review`, `veto` → back to
-  `state["history"][-2].from_agent` (the agent whose output Critic just
-  rejected), never to a terminal node directly.
+  Critic's envelope's `to_agent` (the producer it vetoed), never to a
+  terminal node directly.
+- Critic gates *every* claim producer's latest confidence
+  (`critic.py::_review`), not just the message that reached it: the first
+  producer in pipeline order in the veto band is the one vetoed, so
+  everything downstream reruns. Gating only `history[-1]` let a Spatial
+  confidence of 0.22 pass behind Biology's.
+- Failed null tests withhold claims
+  (`agents/common.py::structure_withheld`): no expression structure
+  (`analysis/structure.py`, parallel analysis on counts, run by Analyst
+  before normalization) withholds Analyst, Spatial and Biology; no spatial
+  structure (`DomainResult.spatially_structured`) withholds Spatial, and
+  Biology then tests expression clusters instead of niches. Withheld
+  producers are not gated, get no evidence, and are left out of
+  `collect_report_claims`/`findings_context_for`; all withheld → escalate.
+  Test with `run_comparison.py --end-to-end --null shuffle_coords,permute_genes`.
 
 Two consequences of that shape that are easy to get wrong:
 
 - `human_review` has two ways in (Critic's `escalate`, QC's `fail`), and
   only the first has Critic's envelope last in `history`. Use
-  `graph/build.py::escalated_message` rather than indexing `history[-2]`.
+  `graph/build.py::escalated_message` (which follows Critic's
+  `reviewed_agent`) rather than indexing `history[-2]`.
 - Vetoes are capped: after `agents/critic.py::MAX_VETOES_PER_AGENT` vetoes
   of the same agent in one run, Critic escalates instead. Real-path agents
   recompute a deterministic result on retry, so an uncapped veto would loop
@@ -146,11 +168,12 @@ node or wrapper that touches Postgres/S3, follow this same gate.
 ### Agents communicate through graph state, not through the Redis bus
 
 `bus/client.py`'s `MessageBus` validates and publishes `MessageEnvelope`s
-to Redis Streams (Constitution Art. XII §4) and is fully implemented — but
-nothing in `graph/` or `agents/` actually calls it. Inter-agent messages
-flow as `MessageEnvelope` objects appended to `state["history"]` inside
-the LangGraph run; the Redis bus is a validated-envelope primitive that
-exists independently. Don't assume a message crossing agents implies a
+to Redis Streams (Constitution Art. XII §4), signed per agent when
+`BUS_SIGNING_SECRET` is set. Inter-agent messages flow as `MessageEnvelope`
+objects appended to `state["history"]` inside the LangGraph run; with
+`BUS_PUBLISH_ENABLED`, `graph/build.py::_publish_to_bus` also mirrors each
+real-path message onto `BUS_STREAM` as an outbound event feed -- the graph
+never reads it back. Don't assume a message crossing agents implies a
 Redis round-trip.
 
 Every agent module under `agents/` (`coordinator.py`, `qc.py`,
@@ -224,7 +247,8 @@ special-casing an agent, or the benchmark stops measuring what runs.
   plausibility checks. Benchmark: `scripts/run_reference_benchmark.py`.
 - `tests/conftest.py` makes OmniPath (ligand-receptor pairs) fail in every
   non-integration test; Enrichr libraries are mocked through
-  `analysis.enrichment.fetch_library`, which is `lru_cache`d per process.
+  `analysis.enrichment.fetch_library` (its live fetch,
+  `fetch_live_library`, is `lru_cache`d per process).
 
 ### Real vs. stub dual path
 
@@ -249,7 +273,11 @@ reviewer corrections, feeds `learning/lora_finetune.py`), `literature_chunks`
 independently of rendered report text), `message_log` (dashboard
 substrate, written by `_with_message_logging`), `escalation_queue`
 (Phase 5 human-review queue), `finetune_runs` (fine-tune/promotion-gate
-log), and `pipeline_runs` (the webapp's async run tracker).
+log), `pipeline_runs` (the webapp's async run tracker and job queue;
+`status` can be `halted`), `kill_switch`/`governance_audit`, `principals`,
+and `data_catalog`/`run_data_usage`. Tables added later are also created on
+first use by `shared/migrations.py`, since `db/schema.sql` only runs on a
+fresh volume.
 
 ### webapp/ composes three surfaces under one FastAPI origin
 
@@ -265,6 +293,16 @@ so the static frontend only ever talks to one server:
    (`pipeline_runner.py::summarize_result`); `claims` is Analyst's claims
    only, since it feeds the reviewer-correction form — Spatial/Biology
    findings reach the user through `report_html`.
+   The image and a labelled reference are optional (`pipeline_runs.image_uri`
+   is NULL for an expression-only run); a reference is checked against the
+   expression data at upload (`analysis/reference.py::check_reference`) and
+   refused alongside an image, since the fused path never reads it.
+   Large files arrive first through `/api/uploads` (`webapp/chunked.py`:
+   chunked, checksummed, resumable, content-addressed under
+   `uploads/<sha>/blob`) and are named in the run request; both routes go
+   through `webapp/inputs.py::prepare_inputs`, which stores an `.h5ad` as
+   uploaded and reads it backed -- don't reintroduce parsing and
+   re-serializing it (15 s and 7 GB for 705k cells).
 2. `GET /api/artifacts/heatmap` — proxies a stored heatmap's `s3://` URI
    into a real `image/png`, since `report/build.py`'s rendered
    `report_html` embeds the raw object-store URI no browser can load;
@@ -284,9 +322,18 @@ importable — that module can legitimately not exist yet.
 bytes]]`, not just an `.h5ad` — a single file dispatches on extension
 (`.h5ad`, `.loom`, a 10x `.h5` matrix, or a `.zip`/`.tar`/`.tar.gz`/`.tgz`
 archive, itself falling back from "is it a 10x mtx bundle" to "does it
-just wrap one recognizable file"), while 2+ files are assumed to be a 10x
-mtx bundle's loose components (`matrix.mtx`/`barcodes.tsv`/
-`features.tsv`, each optionally `.gz`). Any single file can also be
+just wrap one recognizable file"), while 2+ files are an imaging platform's native
+export when their names say so (`data/native_formats.py::read_native`:
+CosMx `*_exprMat_file.csv` + `*_metadata_file.csv` [+ `*_fov_positions_file.csv`],
+Xenium `cell_feature_matrix.h5` + `cells.csv.gz`/`cells.parquet`,
+MERSCOPE `cell_by_gene.csv` + `cell_metadata.csv`), else a 10x mtx
+bundle's loose components (`matrix.mtx`/`barcodes.tsv`/`features.tsv`,
+each optionally `.gz`). An archive is checked for a native export before
+an mtx folder: a Xenium output folder holds both, and the mtx alone has
+no cell positions. `webapp/inputs.py` reads a native export from its
+staged paths (a CosMx exprMat is several GB), so the original names are
+passed alongside. CosMx and MERSCOPE FOV numbers go to `obs["fov_id"]`,
+not `fov`: `fov` is a section key, and FOVs are tiles of one section. Any single file can also be
 plain-gzipped (`_maybe_gunzip`, applied before the rest of the dispatch).
 `.rds` and `.cloupe` are deliberately rejected with a specific message
 pointing at a real conversion path rather than attempted — see that
@@ -380,6 +427,80 @@ drops sentences that don't cite the findings they name. Both degrade to
 SDK against a mock transport, so they need the `anthropic` package but no
 API key or network. Keep new LLM uses inside this pattern: no model output
 may become a claim or change a confidence.
+
+### Every node runs inside the governance layer
+
+`build_graph()` wraps every node (seven agents plus `report`/`human_review`)
+in `governance/guard.py::governed`: kill-switch check before and after the
+step, data-URI validation, then the agent's policy
+(`governance/policy.py::POLICIES`: who it may address, which state keys it
+may write, whether it may claim) checked on its output *before* LangGraph
+merges it. A halt raises `RunHalted`, a breach `GovernanceViolation`; both
+stop the run and are audited. Consequences when changing agents:
+
+- A new state key an agent writes, a new `to_agent`, or a new claim
+  producer must also be added to its `AgentPolicy`, or the run stops with
+  a violation. `tests/test_governance.py` checks policies against
+  `CLAIM_PRODUCERS` and `AgentName`.
+- The kill-switch store is chosen at compile time: `compile_with_memory`
+  reads the process-wide `IN_MEMORY` store (no I/O -- the stub path stays
+  infra-free), `compile_with_postgres` reads the `kill_switch` table and
+  fails closed if it can't. `NEXUS_KILL_SWITCH=true` halts either.
+  Operators: `python -m nexus_agent.governance status|engage|release`, or
+  the webapp's `/api/governance/kill-switch` (an admin principal, or
+  `GOVERNANCE_ADMIN_TOKEN`).
+- Long work inside a node can call `governance.raise_if_halted()` (Vision
+  does between segmentation and embedding); otherwise a running node is
+  not pre-empted, only its output discarded.
+- Tests that engage the in-memory switch must `IN_MEMORY.clear()` after;
+  integration tests must use a `run:<uuid>` scope, never `global`, since
+  the dev Postgres is shared.
+
+### IAM, run execution and the data catalog
+
+- **People** (`iam/`): `AUTH_MODE=off` (default) makes every request
+  `ANONYMOUS_DEV` (admin); `token` requires a bearer token of an active,
+  unexpired principal; `oidc` accepts identity-provider JWTs
+  (`iam/oidc.py`: JWKS signature, issuer, audience, `exp` required; roles
+  via `OIDC_ROLES_CLAIM`/`OIDC_ROLE_MAP`) plus issued `nxa_` tokens. Gate
+  new routes with `Depends(require("<role>"))` -- roles nest admin ⊃
+  reviewer ⊃ submitter. With auth on, the report's heatmaps are inlined as
+  data: URIs (an `<img>` can't send a token).
+- **Agents** (`governance/registry.py`): the register is the one place an
+  agent's permissions are stated -- `POLICIES`, storage scopes and DB
+  grants all derive from it (`governance/data_access.py`). Inside a
+  governed step every `data/object_store.py` read/write is checked
+  (`ENFORCE_AGENT_STORAGE_SCOPES`, on by default): run inputs the agent
+  names plus its prefixes (`{run_id}`-scoped). A denial is audited and
+  re-raised when the step ends, even if the agent's own `except` swallowed
+  it. A new object-store key an agent reads or writes needs a register
+  entry, or real runs stop with a violation. With `AGENT_DB_ROLES=true`,
+  modules reached during a step connect through `shared/db.py::connect` as
+  the agent's own role (`python -m nexus_agent.governance
+  provision-db-roles` creates them from `db_grants`); a new table an agent
+  touches needs a grant there. Migrations stay on raw `psycopg.connect`.
+- **Tests**: a fake `put_*` must return a key-shaped URI
+  (`f"s3://fake/{key}"`), or a later agent's read of it is denied.
+- **Runs** (`jobs/`): `create_run` stores the submission's `params`;
+  `RUN_EXECUTOR=inprocess` executes in the webapp behind a semaphore,
+  `queue` leaves it to workers claiming with `FOR UPDATE SKIP LOCKED`.
+  Both heartbeat; stale `running` rows are requeued or failed
+  (`recover_stale`). A new `run_pipeline_job` keyword must be added to
+  `jobs/queue.py::_PARAM_KEYS` or queued runs silently drop it.
+- **Reference data** (`data/catalog.py`): `enrichment.fetch_library`,
+  `communication._cellphonedb_pairs` and `annotation._database` (markers)
+  read `catalog.pinned(...)` first (`DATA_CATALOG_MODE`; lookups cached
+  60 s); usage is recorded once per run through
+  `governance.guard.current_step()`, so it only records inside a governed
+  node. Critic admits a citation only if its passage is in the pinned
+  literature-corpus manifest (`agents/critic.py::_CatalogedCorpus`) and
+  reports drops in `payload["data_catalog"]`. Mode `off` must never touch
+  Postgres (benchmarks run without infra).
+- **Heatmaps** are computed in batches (`xai/gradcam.py::*_batch`, exact:
+  neither VGG16 nor the ViT mixes samples), via `critic.py::_batched_heatmaps`.
+- **Schema**: add new tables/columns to both `db/schema.sql` and
+  `shared/migrations.py::MIGRATIONS` (append-only, `IF NOT EXISTS`); code
+  that needs them calls `ensure_schema(dsn)` first.
 
 ### Best-effort persistence logs, it doesn't raise
 

@@ -728,6 +728,77 @@ Still open from it:
       (gene stability) sits near 1.0 there, so it doesn't rank them.
 - [ ] Not yet run on an external agent benchmark (SpatialBench).
 
+**Bruker CosMx SMI** (`data/cosmx.py`; `fetch_platform_datasets.py`
+fetches the 6K lymph node with Bruker's cell types, the 6K frontal cortex,
+and the whole-transcriptome + 64-plex protein breast sample from Bruker's
+public bucket; `examples_out/comparison_cosmx*.json`). AtoMx flat files
+are also accepted as an upload, loose or zipped.
+
+- [x] Control probes (negative, system control, false code) are dropped
+      from the matrix and kept as per-cell QC counts; pixels converted to
+      microns from the FOV file; FOVs stored as `fov_id` so the spatial
+      graph isn't cut at tile borders.
+- [x] Cell typing on the lymph node (2,000 cells x 3 seeds): NEXUS 0.58
+      of all cells named correctly (precision 0.84 at coverage 0.70),
+      agent-style baseline 0.62, per-cell argmax 0.34. APC,
+      interferon-stimulated, epithelial and "nonspecific" cells are not
+      scored.
+- [x] Enrichment false positives on random panel lists: 0-4% (genome
+      background 2-16%).
+- [x] End to end, 3,000 cells each: 3/3 `pass`, QC passing 99-100%.
+- [ ] Niches can't be scored: the only labels are cell types (ARI 0.09
+      against them; Louvain on expression 0.27), and 2,000 cells sampled
+      from a 1.85M-cell section are too sparse for a spatial graph.
+- [ ] The protein panel is stored (`obsm["protein"]`) but no agent
+      analyses it, and the morphology stains (`obsm["morphology_stains"]`)
+      aren't used by Vision; there is no CosMx image.
+
+**Imaging-based platforms, native exports** (`data/native_formats.py`:
+CosMx flat files, Xenium `cell_feature_matrix.h5` + `cells.csv.gz`/
+`cells.parquet`, MERSCOPE `cell_by_gene.csv` + `cell_metadata.csv`;
+loose or zipped, in the upload and the fetcher alike).
+
+- [x] Xenium reader checked on six real 10x output bundles: same cells and
+      coordinates as the fetched data, 1-9 s per bundle (709k cells).
+- [x] A native Xenium bundle (Prime 5K mouse brain, 63,173 cells x 5,006
+      genes) uploaded through the webapp ran the full graph to `pass`.
+- [x] End to end, 3,000 cells each, reports saved to
+      `examples_out/reports/<dataset>/`: 12/12 `pass` on every
+      imaging-based dataset -- Xenium (3), Xenium Prime 5K (3), CosMx (3),
+      MERFISH (Moffitt, Allen) and seqFISH; QC passing on all, Analyst
+      confidence 0.39-0.79, Spatial 0.45-0.83
+      (`examples_out/comparison_imaging_e2e.json`,
+      `comparison_cosmx_e2e.json`).
+- [ ] MERSCOPE is tested on synthetic files only: Vizgen's public data
+      needs a Google Cloud account (anonymous reads return 403).
+- [ ] The platforms' own images (DAPI/morphology stains, CosMx
+      immunofluorescence) are not used: Vision expects an H&E-like RGB
+      image, and fusion needs image cells matched to expression cells.
+      CosMx stain intensities are kept in `obsm["morphology_stains"]`.
+- [ ] Protein-imaging platforms (CODEX/PhenoCycler, IMC, CosMx protein
+      alone) are out of scope: the agents analyse RNA counts.
+
+**A cell language model as a zero-shot typer** (`benchmark/c2s.py`;
+`scripts/run_comparison.py ... --experiments B --c2s`;
+`examples_out/comparison_c2s.json`, Supplementary Table 19). C2S-Scale
+(Gemma-2 2B) given each cell's genes ranked by expression, scored like the
+other experiment-B methods (2,000 cells x 3 seeds; correct of all):
+
+| dataset | markers | agent-style | C2S-Scale 2B |
+|---|---|---|---|
+| Moffitt MERFISH | 0.75 | 0.86 | 0.50 |
+| Allen MERFISH | 0.93 | 0.80 | 0.61 |
+| Slide-seqV2 | 0.34 | 0.45 | 0.45 |
+| CosMx 6K lymph node | 0.58 | 0.62 | 0.63 |
+
+- [x] Not adopted: clearly worse on both mouse MERFISH panels, level with
+      the agent-style baseline elsewhere; on the lymph node it calls 74%
+      of cells B cells. It stays a benchmark baseline only (GPU, ~6 GB of
+      weights); no agent uses it.
+- [ ] Mouse gene symbols must be upper-cased (in their own case it called
+      75% of brain cells "thymocyte"); that choice was made on a 300-cell
+      Moffitt pilot, i.e. on benchmark data.
+
 **Every open 10x chemistry with an image** (`fetch_platform_datasets.py`
 now also fetches Xenium Prime 5K skin/lymph node/mouse brain, Visium v1
 fresh-frozen and FFPE, CytAssist FFPE/fresh-frozen and Visium HD at 16 um
@@ -760,6 +831,47 @@ have no published labels, so only C, D and F apply:
 - [ ] Pathway lists on whole-transcriptome samples are still 260-920
       terms per run, and 6-45 of them are disease/drug-named (flagged).
 
+### Governance and security in every agent (2026-12-09, Constitution v1.6)
+
+- [x] Kill switch (`governance/kill_switch.py`): `global`, `agent:<name>`
+      and `run:<uuid>` scopes; env var, in-process and Postgres stores;
+      checked before/after every node and inside Vision; fails closed when
+      the Postgres store can't be read; halted webapp runs show `halted`.
+- [x] Per-agent policies enforced on every node's output
+      (`governance/policy.py`), data-URI validation on every step, and a
+      `governance_audit` trail.
+- [x] Webapp: admin-token-protected kill-switch endpoints, new runs refused
+      while globally halted, heatmap proxy limited to this bucket's heatmaps.
+- [ ] Analyst, Spatial and Biology don't yet call `raise_if_halted()`
+      inside their long steps (only between steps).
+- [x] People: principals with roles and hashed bearer tokens
+      (`iam/`, `AUTH_MODE=token`) on the webapp and review API; corrections
+      attributed to the logged-in reviewer.
+- [x] Agents: one register of identities, roles, owners, versions and
+      permissions (`governance/registry.py`, `GET /api/governance/agents`);
+      per-agent HMAC-signed Redis-bus messages (`BUS_SIGNING_SECRET`).
+- [x] Execution: Postgres-backed run queue and workers (`jobs/`,
+      `RUN_EXECUTOR=queue`), concurrency limit, heartbeats, stale-run
+      requeue/fail; measured per-agent step duration and queue depth in
+      `/metrics`; idempotent migrations (`shared/migrations.py`).
+- [x] Data: versioned, checksum-verified catalog of Enrichr libraries and
+      OmniPath pairs (`data/catalog.py`, `DATA_CATALOG_MODE`), per-run usage
+      recorded and listed in the report.
+- [x] Per-agent data access from the register: object-store scopes
+      enforced in every step; per-agent Postgres roles with exactly the
+      register's grants (`provision-db-roles`, `AGENT_DB_ROLES`), verified
+      by running the real pipeline as those roles.
+- [x] OIDC sign-in (`AUTH_MODE=oidc`) and expiring issued tokens.
+- [x] Marker database and literature-corpus manifest in the catalog;
+      Critic admits only catalogued passages as citations.
+- [x] Critic's heatmaps computed in exact batches.
+- [x] Graph messages mirrored onto the Redis bus as an event feed
+      (`BUS_PUBLISH_ENABLED`); control flow stays in graph state.
+- [ ] Object-store scopes are enforced in-process; the store itself still
+      has one credential (per-agent MinIO/S3 policies would need one
+      client per agent).
+- [ ] SHAP evidence is still one explanation per cell.
+
 ### CI
 
 - [x] `.github/workflows/tests.yml` runs the fast suite on pushes to `main`
@@ -774,6 +886,18 @@ refiner-not-LoRA fine-tune path) and the Art. VIII checklist below:
 
 **Scientific core**
 
+- [x] Critic gated only the last claim producer: `critic_node` thresholded
+      `history[-1].confidence` (Biology's, when enrichment runs), and a
+      failed spatial-structure test was an advisory flag. Whole-run nulls
+      (`run_comparison.py --end-to-end --null shuffle_coords,permute_genes`;
+      before the fix `examples_out/comparison_null_before_fix.json`): all 6
+      shuffled-coordinate runs passed with Spatial confidence 0.22-0.41 and
+      still reported niches and 7-110 ligand-receptor pairs; 2 of 6
+      permuted-gene runs passed. Fixed: Critic gates every producer
+      (`critic.py::_review`), and failed null tests withhold the claims they
+      govern (`agents/common.py::structure_withheld`), with a new
+      expression-structure test for Analyst (`analysis/structure.py`).
+      After: `examples_out/comparison_null.json`.
 - [ ] Cross-modal registration (Art. XII §1). Fusion requires Vision's
       cell count to equal the expression row count, which real
       Visium/HEST samples do not satisfy; `data/container.py::
@@ -805,11 +929,11 @@ refiner-not-LoRA fine-tune path) and the Art. VIII checklist below:
 - [ ] Runs execute in in-process `BackgroundTasks`: a restart leaves rows
       stuck in `running`, and there is no concurrency limit, stale-run
       recovery or cancellation.
-- [ ] Critic's evidence loop builds a new `Vgg16Embedder`, re-fetches the
-      image and refits PCA per claim; per-cell SHAP will not scale to
-      thousands of cells.
-- [ ] The Redis bus (`bus/client.py`) is implemented but nothing in the
-      graph uses it.
+- [ ] Critic's evidence loop loads the image, models and SHAP inputs once
+      and batches heatmaps, but per-cell SHAP will not scale to thousands
+      of cells.
+- [x] The Redis bus carries a mirror of every real-path graph message when
+      `BUS_PUBLISH_ENABLED` (outbound feed; the graph doesn't consume it).
 
 **Project hygiene**
 
