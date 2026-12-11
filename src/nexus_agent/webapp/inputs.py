@@ -5,10 +5,11 @@ An `.h5ad` is stored exactly as uploaded and inspected in backed mode
 (only `obs`, `var`, `obsm` and `uns` are read, never the matrix). Parsing a
 705,000-cell `.h5ad` and re-serializing it took 15 s and 7 GB of memory,
 and stored an uncompressed copy several times the size of the upload.
-Other formats (`.loom`, 10x `.h5`, mtx bundles, CosMx flat files,
+Other formats (`.loom`, 10x `.h5`, mtx bundles, imaging-platform exports,
 archives, gzipped files) must be converted, so they are read in full and
-written as `.h5ad`. CosMx flat files are streamed from their paths in row
-chunks rather than loaded as bytes: a 6K-panel exprMat is several GB.
+written as `.h5ad`. Imaging-platform exports (CosMx, Xenium, MERSCOPE;
+`data/native_formats.py`) are read from their paths rather than loaded as
+bytes: a CosMx 6K exprMat is several GB.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from pathlib import Path
 import anndata as ad
 
 from nexus_agent.analysis.reference import check_reference, is_spot_based
-from nexus_agent.data.cosmx import find_cosmx_files, is_cosmx_name, read_cosmx
+from nexus_agent.data.native_formats import is_native_name, read_native
 from nexus_agent.data.object_store import put_anndata, put_array, put_file
 from nexus_agent.webapp.uploads import read_expression_upload, read_image_upload
 
@@ -54,11 +55,8 @@ def _open(files: list[UploadedFile]):
             return ad.read_h5ad(files[0].path, backed="r"), True
         except Exception as exc:  # noqa: BLE001 -- surfaced as the upload's error
             raise ValueError(f"{files[0].filename!r} is not a readable .h5ad file: {exc}") from exc
-    if any(is_cosmx_name(f.filename) for f in files):
-        cosmx = find_cosmx_files([f.path for f in files], [f.filename for f in files])
-        if cosmx is None:
-            raise ValueError("a CosMx export needs its *_exprMat_file.csv; only its other flat files were uploaded")
-        return read_cosmx(cosmx["expr"], cosmx["metadata"], cosmx["fov"]), False
+    if any(is_native_name(f.filename) for f in files):
+        return read_native([f.path for f in files], [f.filename for f in files]), False
     return read_expression_upload([(f.filename, f.path.read_bytes()) for f in files]), False
 
 

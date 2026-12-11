@@ -42,6 +42,8 @@ def main() -> None:
     parser.add_argument("--report-dir", type=Path, default=REPO_ROOT / "examples_out" / "reports",
                         help="where D saves each run's report.md, map, tables and HTML (one folder per dataset)")
     parser.add_argument("--experiments", default="ABCEF", help="letters to run (D also needs --end-to-end)")
+    parser.add_argument("--c2s", action="store_true",
+                        help="add C2S-Scale (Gemma-2 2B) to B; needs a GPU and downloads ~6 GB once")
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
 
@@ -63,7 +65,7 @@ def main() -> None:
             if "B" in args.experiments and (name in cmp.TYPE_LABEL_MAPS or name == "allen_merfish_brain"):
                 print(f"[B] cell typing {name} seed={seed}", flush=True)
                 results["cell_typing"].append(
-                    cmp.compare_cell_typing(name, args.data_dir, max_cells=args.max_cells, seed=seed)
+                    cmp.compare_cell_typing(name, args.data_dir, max_cells=args.max_cells, seed=seed, c2s=args.c2s)
                 )
         if not args.skip_enrichment and "C" in args.experiments:
             print(f"[C] enrichment false positives {name}", flush=True)

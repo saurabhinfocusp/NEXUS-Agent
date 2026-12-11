@@ -60,16 +60,17 @@
         <fieldset class="upload-group">
           <legend>1. Expression data <span class="required-tag">required</span></legend>
           <input type="file" id="expression" name="expression" class="dropzone-input visually-hidden"
-                 accept=".h5ad,.loom,.h5,.zip,.tar,.tar.gz,.tgz,.mtx,.gz,.tsv,.csv" multiple aria-describedby="expression-hint">
+                 accept=".h5ad,.loom,.h5,.zip,.tar,.tar.gz,.tgz,.mtx,.gz,.tsv,.csv,.parquet" multiple aria-describedby="expression-hint">
           <label class="dropzone" id="expression-drop" for="expression" data-kind="expression">
             <span class="dropzone-title">Drop expression file(s) here, or click to choose</span>
-            <span class="dropzone-sub">.h5ad · .loom · 10x .h5 · 10x mtx bundle · CosMx flat files (.zip/.tar.gz, or the files together)</span>
+            <span class="dropzone-sub">.h5ad · .loom · 10x .h5 · 10x mtx bundle · CosMx, Xenium or MERSCOPE export (.zip/.tar.gz, or the files together)</span>
           </label>
           <ul class="file-list" id="expression-files" aria-live="polite"></ul>
           <span class="field-hint" id="expression-hint">For a 10x mtx bundle, select <code>matrix.mtx</code>,
             <code>barcodes.tsv</code> and <code>features.tsv</code> together; for a CosMx export,
             its <code>*_exprMat_file.csv</code>, <code>*_metadata_file.csv</code> and
-            <code>*_fov_positions_file.csv</code>.</span>
+            <code>*_fov_positions_file.csv</code>; for Xenium, <code>cell_feature_matrix.h5</code> +
+            <code>cells.csv.gz</code>; for MERSCOPE, <code>cell_by_gene.csv</code> + <code>cell_metadata.csv</code>.</span>
         </fieldset>
 
         <fieldset class="upload-group">
@@ -137,6 +138,11 @@
               <code>*_metadata_file.csv</code>, <code>*_fov_positions_file.csv</code>, gzipped or not) selected
               together or zipped. Negative-probe and other control columns are dropped and kept as per-cell QC
               counts; coordinates are converted to microns.</li>
+            <li>10x Genomics Xenium: <code>cell_feature_matrix.h5</code> + <code>cells.csv.gz</code> (or
+              <code>cells.parquet</code>) from the output folder, selected together or zipped (the whole output
+              folder zipped also works). Control probes and codewords are dropped.</li>
+            <li>Vizgen MERSCOPE: <code>cell_by_gene.csv</code> + <code>cell_metadata.csv</code>, selected together
+              or zipped. <code>Blank-*</code> barcodes are dropped and kept as a per-cell QC count.</li>
             <li>Any single file can be gzipped (<code>expression.h5ad.gz</code>, <code>image.tiff.gz</code>);
               it is decompressed on the server.</li>
             <li>Seurat/SingleCellExperiment <code>.rds</code>: convert to <code>.h5ad</code> first

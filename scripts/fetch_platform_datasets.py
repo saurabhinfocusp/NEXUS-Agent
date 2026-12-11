@@ -5,7 +5,13 @@ Squidpy sets `scripts/run_benchmark.py` already reads. The tissue image is
 kept beside the raw files and its path recorded in `uns["image"]`.
 
 No account or token needed: 10x's CDN (direct links, or Squidpy's mirror of
-it) and the Allen Brain Cell Atlas's public S3 bucket (MERFISH).
+it), the Allen Brain Cell Atlas's public S3 bucket (MERFISH) and Bruker's
+public CosMx bucket. CosMx releases are zips of flat files dominated by the
+per-transcript table (33 GB of the lymph node's 35 GB); only the expression
+matrix, cell metadata and FOV positions are read out of them, with HTTP range
+requests, so nothing else is downloaded. The lymph node carries Bruker's
+published cell types; the breast section has RNA and protein on the same
+cells (protein in obsm["protein"]).
 
     name                              chemistry                        species tissue      image
     allen_merfish_brain               MERFISH (Zhuang)                 mouse   brain       -
@@ -28,6 +34,9 @@ it) and the Allen Brain Cell Atlas's public S3 bucket (MERFISH).
     cytassist_ff_mouse_brain          Visium CytAssist v2 fresh frozen mouse   brain       hires H&E
     visium_hd_mouse_brain             Visium HD (16 um bins)           mouse   brain       hires H&E
     visium_hd_human_lung              Visium HD (16 um bins)           human   lung        hires H&E
+    cosmx_human_lymph_node            CosMx SMI 6K Discovery (6,175)   human   lymph node  -
+    cosmx_human_frontal_cortex        CosMx SMI 6K (6,078, pre-release) human  brain       -
+    cosmx_human_breast                CosMx SMI WTx + 64-plex protein  human   breast      -
 
 "hires H&E" is Space Ranger's ~2,000 px tissue image; `--full-res-images`
 also fetches the full-resolution Visium/CytAssist TIFFs (~0.5-3 GB each).
@@ -42,11 +51,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import gzip
+import io
 import shutil
 import tarfile
 import urllib.request
+import zipfile
 from pathlib import Path
+
+import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 OUT_DIR = REPO_ROOT / "data" / "anndata"
@@ -118,6 +130,29 @@ DATASETS: dict[str, dict] = {
         "Visium_HD_Human_Lung_Cancer_post_Xenium_Prime_5K_Experiment2",
     },
 }
+COSMX_BUCKET = "https://smi-public.objects.liquidweb.services"
+DATASETS.update({
+    "cosmx_human_lymph_node": {
+        "kind": "cosmx", "platform": "CosMx 6K",
+        "zip": "LN28_6k/flat_files.zip",
+        "expr": "S0_exprMat_file.csv.gz", "metadata": "S0_metadata_file.csv.gz", "fov": "S0_fov_positions_file.csv.gz",
+    },
+    "cosmx_human_frontal_cortex": {
+        "kind": "cosmx", "platform": "CosMx 6K",
+        "zip": "6k_release/flatFiles.zip",
+        "expr": "S3/S3_exprMat_file.csv.gz", "metadata": "S3/S3_metadata_file.csv.gz",
+        "fov": "S3/S3_fov_positions_file.csv.gz",
+    },
+    "cosmx_human_breast": {
+        "kind": "cosmx", "platform": "CosMx WTx + protein",
+        "zip": "multiomic_breast/Flatfiles_RNA.zip",
+        "expr": "Flatfiles_RNA/flatFiles/BreastCancer/BreastCancer_exprMat_file.csv.gz",
+        "metadata": "Flatfiles_RNA/flatFiles/BreastCancer/BreastCancer_metadata_file.csv.gz",
+        "fov": "Flatfiles_RNA/flatFiles/BreastCancer/BreastCancer_fov_positions_file.csv.gz",
+        "protein_zip": "multiomic_breast/Flatfiles_Protein.zip",
+        "protein_expr": "Flatfiles_Protein/flatFiles/BreastCancer/BreastCancer_exprMat_file.csv.gz",
+    },
+})
 ALL = list(DATASETS)
 HD_BIN = "square_016um"
 
@@ -162,24 +197,14 @@ def _image_record(path: Path | None, kind: str, coordinates: str) -> dict:
 
 
 def fetch_xenium(name: str, spec: dict, full_res: bool):
-    import pandas as pd
-    import scanpy as sc
+    from nexus_agent.data.xenium import read_xenium
 
     stem = f"{TENX}/{spec['stem']}"
     folder = RAW_DIR / name
     matrix = _download(f"{stem}_cell_feature_matrix.h5", folder / "cell_feature_matrix.h5")
     cells = _download(f"{stem}_cells.csv.gz", folder / "cells.csv.gz")
-    adata = sc.read_10x_h5(matrix, gex_only=True)  # drops negative-control probes/codewords
-    adata.var_names_make_unique()
-    with gzip.open(cells, "rt") as fh:
-        meta = pd.read_csv(fh).set_index("cell_id")
-    meta.index = meta.index.astype(str)
-    adata = adata[adata.obs_names.isin(meta.index)].copy()
-    meta = meta.loc[adata.obs_names]
-    adata.obsm["spatial"] = meta[["x_centroid", "y_centroid"]].to_numpy()
-    for col in ("transcript_counts", "cell_area", "nucleus_area"):
-        if col in meta:
-            adata.obs[col] = meta[col].to_numpy()
+    # The same reader as a Xenium upload (drops control probes/codewords).
+    adata = read_xenium(matrix, cells)
     adata = adata[adata.X.sum(axis=1).A1 >= 10].copy()  # 10x's own minimum for clustering
     image = None
     if spec.get("he"):
@@ -338,12 +363,85 @@ def fetch_allen_merfish(name: str, spec: dict, full_res: bool):
     return adata
 
 
+class _HTTPRangeFile(io.RawIOBase):
+    """A read-only, seekable view of a remote file through HTTP range
+    requests, so `zipfile` can read one member of a large remote zip
+    without downloading the rest."""
+
+    def __init__(self, url: str):
+        self.url, self.pos = url, 0
+        request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "nexus-agent-dataset-fetch"})
+        with urllib.request.urlopen(request, timeout=120) as response:
+            self.size = int(response.headers["Content-Length"])
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.pos
+
+    def seek(self, offset, whence=io.SEEK_SET):
+        base = {io.SEEK_SET: 0, io.SEEK_CUR: self.pos, io.SEEK_END: self.size}[whence]
+        self.pos = base + offset
+        return self.pos
+
+    def readinto(self, buffer):
+        if self.pos >= self.size or len(buffer) == 0:
+            return 0
+        end = min(self.pos + len(buffer), self.size) - 1
+        request = urllib.request.Request(
+            self.url, headers={"Range": f"bytes={self.pos}-{end}", "User-Agent": "nexus-agent-dataset-fetch"}
+        )
+        with urllib.request.urlopen(request, timeout=300) as response:
+            data = response.read()
+        buffer[: len(data)] = data
+        self.pos += len(data)
+        return len(data)
+
+
+def _zip_member(url: str, member: str, dest: Path) -> Path:
+    if dest.exists():
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    with zipfile.ZipFile(io.BufferedReader(_HTTPRangeFile(url), buffer_size=1 << 23)) as archive:
+        with archive.open(member) as src, tmp.open("wb") as out:
+            shutil.copyfileobj(src, out, length=1 << 23)
+    tmp.rename(dest)
+    return dest
+
+
+def fetch_cosmx(name: str, spec: dict, full_res: bool):
+    from nexus_agent.data.cosmx import read_cosmx
+
+    folder = RAW_DIR / name
+    url = f"{COSMX_BUCKET}/{spec['zip']}"
+    files = {role: _zip_member(url, spec[role], folder / Path(spec[role]).name) for role in ("expr", "metadata", "fov")}
+    protein = None
+    if spec.get("protein_zip"):
+        protein = _zip_member(
+            f"{COSMX_BUCKET}/{spec['protein_zip']}", spec["protein_expr"], folder / ("protein_" + Path(spec["protein_expr"]).name)
+        )
+    adata = read_cosmx(files["expr"], files["metadata"], files["fov"], protein_expr_path=protein)
+    adata = adata[np.asarray(adata.X.sum(axis=1)).ravel() >= 10].copy()  # same floor as Xenium above
+    cosmx = adata.uns.get("cosmx", {})
+    adata.uns.clear()
+    adata.uns["cosmx"] = {k: v for k, v in cosmx.items() if not isinstance(v, list)}
+    if protein is not None:
+        adata.uns["cosmx"]["protein_controls"] = ",".join(cosmx.get("protein_controls", []))
+    return adata
+
+
 READERS = {
     "allen": fetch_allen_merfish,
     "xenium": fetch_xenium,
     "squidpy_visium": fetch_squidpy_visium,
     "spaceranger": fetch_spaceranger,
     "visium_hd": fetch_visium_hd,
+    "cosmx": fetch_cosmx,
 }
 
 
@@ -352,8 +450,11 @@ def fetch(name: str, *, full_res: bool = False) -> Path:
     adata = READERS[spec["kind"]](name, spec, full_res)
     adata.obs_names = adata.obs_names.astype(str)
     image = adata.uns.get("image") or {}
+    cosmx = adata.uns.get("cosmx")
     for key in list(adata.uns):  # keep the .h5ad small and portable
         del adata.uns[key]
+    if cosmx:
+        adata.uns["cosmx"] = cosmx
     adata.uns["platform"] = spec["platform"]
     if image:
         adata.uns["image"] = image

@@ -304,14 +304,18 @@ importable — that module can legitimately not exist yet.
 bytes]]`, not just an `.h5ad` — a single file dispatches on extension
 (`.h5ad`, `.loom`, a 10x `.h5` matrix, or a `.zip`/`.tar`/`.tar.gz`/`.tgz`
 archive, itself falling back from "is it a 10x mtx bundle" to "does it
-just wrap one recognizable file"), while 2+ files are a Bruker CosMx export's
-flat files when named `*_exprMat_file.csv`/`*_metadata_file.csv`/
-`*_fov_positions_file.csv` (`data/cosmx.py`), else a 10x mtx bundle's
-loose components (`matrix.mtx`/`barcodes.tsv`/`features.tsv`, each
-optionally `.gz`). `webapp/inputs.py` reads a CosMx upload from its
-staged paths instead (the exprMat is several GB), so the original names
-are passed alongside. CosMx FOV numbers go to `obs["fov_id"]`, not `fov`:
-`fov` is a section key, and FOVs are tiles of one section. Any single file can also be
+just wrap one recognizable file"), while 2+ files are an imaging platform's native
+export when their names say so (`data/native_formats.py::read_native`:
+CosMx `*_exprMat_file.csv` + `*_metadata_file.csv` [+ `*_fov_positions_file.csv`],
+Xenium `cell_feature_matrix.h5` + `cells.csv.gz`/`cells.parquet`,
+MERSCOPE `cell_by_gene.csv` + `cell_metadata.csv`), else a 10x mtx
+bundle's loose components (`matrix.mtx`/`barcodes.tsv`/`features.tsv`,
+each optionally `.gz`). An archive is checked for a native export before
+an mtx folder: a Xenium output folder holds both, and the mtx alone has
+no cell positions. `webapp/inputs.py` reads a native export from its
+staged paths (a CosMx exprMat is several GB), so the original names are
+passed alongside. CosMx and MERSCOPE FOV numbers go to `obs["fov_id"]`,
+not `fov`: `fov` is a section key, and FOVs are tiles of one section. Any single file can also be
 plain-gzipped (`_maybe_gunzip`, applied before the rest of the dispatch).
 `.rds` and `.cloupe` are deliberately rejected with a specific message
 pointing at a real conversion path rather than attempted — see that

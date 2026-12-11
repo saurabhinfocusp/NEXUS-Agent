@@ -132,7 +132,7 @@ def test_upload_of_loose_flat_files_and_of_a_zip(tmp_path):
             archive.writestr(f"export/{name}", data)
     _assert_reads(read_expression_upload([("export.zip", buffer.getvalue())]))
 
-    with pytest.raises(ValueError, match="CosMx export"):
+    with pytest.raises(ValueError, match="imaging platform.s export"):
         read_expression_upload([("counts.csv", b"a,b\n1,2\n")])
 
 

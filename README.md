@@ -273,7 +273,13 @@ is read from its AtoMx flat files (`*_exprMat_file.csv`,
 `*_metadata_file.csv`, `*_fov_positions_file.csv`, gzipped or not),
 selected together or zipped (`data/cosmx.py::read_cosmx`): control probes
 are dropped from the matrix and kept as per-cell QC counts, and pixel
-coordinates are converted to microns. Either the image or a
+coordinates are converted to microns. A 10x Genomics Xenium run is read
+from its output folder's `cell_feature_matrix.h5` + `cells.csv.gz` (or
+`cells.parquet`), and a Vizgen MERSCOPE export from `cell_by_gene.csv` +
+`cell_metadata.csv`, likewise selected together or zipped
+(`data/native_formats.py`). The matrix alone is refused for these
+platforms, since without the cell table its cells have no positions.
+Either the image or a
 single expression file can also be plain-gzipped on its own (e.g.
 `image.tiff.gz`, `expression.h5ad.gz`) -- it's decompressed automatically
 before the usual extension-based dispatch. Seurat/SingleCellExperiment

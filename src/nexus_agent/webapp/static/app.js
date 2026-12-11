@@ -117,7 +117,7 @@ const pollHandles = new Map();
 const PICKERS = {
   expression: {
     multiple: true,
-    extensions: [".h5ad", ".loom", ".h5", ".zip", ".tar", ".tar.gz", ".tgz", ".mtx", ".tsv", ".csv"],
+    extensions: [".h5ad", ".loom", ".h5", ".zip", ".tar", ".tar.gz", ".tgz", ".mtx", ".tsv", ".csv", ".parquet"],
   },
   image: { multiple: false, extensions: [".png", ".jpg", ".jpeg", ".tif", ".tiff"] },
   reference: { multiple: false, extensions: [".h5ad", ".loom"] },
@@ -160,20 +160,29 @@ function fileProblems(kind, files) {
   if (kind === "expression" && problems.length === 0) {
     const names = files.map((f) => f.name.toLowerCase());
     const has = (re) => names.some((n) => re.test(n));
-    const cosmxParts = names.some((n) => /\.csv(\.gz)?$/.test(n));
     const looseParts = names.some((n) => /\.(mtx|tsv)(\.gz)?$/.test(n));
-    if (cosmxParts) {
-      // A Bruker CosMx export: its flat files, selected together.
-      const missing = [];
-      if (!has(/_exprmat_file\.csv(\.gz)?$/)) missing.push("*_exprMat_file.csv");
-      if (!has(/_metadata_file\.csv(\.gz)?$/)) missing.push("*_metadata_file.csv");
-      const strays = files.filter((f) => !/_(exprmat|metadata|fov_positions)_file\.csv(\.gz)?$/.test(f.name.toLowerCase()));
+    // An imaging platform's native export: counts plus a table of cell
+    // positions, selected together (data/native_formats.py on the server).
+    const NATIVE = [
+      { name: "CosMx", detect: /_(exprmat|metadata|fov_positions)_file\.csv(\.gz)?$/,
+        parts: [[/_exprmat_file\.csv(\.gz)?$/, "*_exprMat_file.csv"], [/_metadata_file\.csv(\.gz)?$/, "*_metadata_file.csv"]] },
+      { name: "Xenium", detect: /(cell_feature_matrix\.h5|cells\.csv(\.gz)?|cells\.parquet)$/,
+        parts: [[/cell_feature_matrix\.h5$/, "cell_feature_matrix.h5"], [/cells\.(csv(\.gz)?|parquet)$/, "cells.csv.gz"]] },
+      { name: "MERSCOPE", detect: /(cell_by_gene|cell_metadata)[^/]*\.csv(\.gz)?$/,
+        parts: [[/cell_by_gene[^/]*\.csv(\.gz)?$/, "cell_by_gene.csv"], [/cell_metadata[^/]*\.csv(\.gz)?$/, "cell_metadata.csv"]] },
+    ];
+    const native = NATIVE.find((kind) => names.some((n) => kind.detect.test(n)));
+    if (native) {
+      const missing = native.parts.filter(([re]) => !has(re)).map(([, label]) => label);
+      const strays = files.filter((f) => !native.detect.test(f.name.toLowerCase()));
       if (missing.length) {
-        problems.push(`A CosMx export needs its flat files selected together (missing ${missing.join(", ")}).`);
+        problems.push(`A ${native.name} export needs its files selected together (missing ${missing.join(", ")}).`);
       }
       if (strays.length) {
-        problems.push(`A CosMx export is read from its *_exprMat_file, *_metadata_file and *_fov_positions_file CSVs; remove ${strays.map((f) => f.name).join(", ")}.`);
+        problems.push(`A ${native.name} export is read from ${native.parts.map(([, l]) => l).join(" + ")}; remove ${strays.map((f) => f.name).join(", ")}.`);
       }
+    } else if (names.some((n) => /\.(csv(\.gz)?|parquet)$/.test(n))) {
+      problems.push("A CSV or Parquet file is read only as part of a CosMx, Xenium or MERSCOPE export.");
     } else if (files.length > 1 || looseParts) {
       const missing = [];
       if (!has(/matrix\.mtx(\.gz)?$/)) missing.push("matrix.mtx");
@@ -243,7 +252,7 @@ function onSelectionChanged(kind) {
     // A loose mtx bundle's file names say nothing about the sample; a
     // CosMx export's share a sample prefix.
     const cosmx = selectedFiles.expression
-      .map((f) => f.name.match(/^(.+?)_(exprMat|metadata|fov_positions)_file\.csv(\.gz)?$/i))
+      .map((f) => f.name.match(/^(.+?)_(?:(?:exprMat|metadata|fov_positions)_file\.csv|cell_feature_matrix\.h5|cells\.csv|cells\.parquet)(\.gz)?$/i))
       .find(Boolean);
     if (cosmx) {
       document.getElementById("sample_id").value = cosmx[1];

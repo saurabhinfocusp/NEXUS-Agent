@@ -60,7 +60,30 @@ def _merfish_map() -> dict[str, set[str]]:
     return out
 
 
-TYPE_LABEL_MAPS = {"merfish": _merfish_map(), "slideseqv2": SLIDESEQ_LABEL_MAP}
+# Bruker's curated CosMx 6K lymph node labels. APC, interferon-stimulated,
+# epithelial and "nonspecific" cells have no counterpart in the marker
+# list and are not scored.
+COSMX_LYMPH_NODE_LABEL_MAP = {
+    "B cell 1": {"B cell"},
+    "B cell 2": {"B cell"},
+    "B cell 3": {"B cell"},
+    "GC B cell": {"B cell"},
+    "CD4 T cell": {"T cell"},
+    "CD8 T cell": {"T cell"},
+    "NK cell": {"NK cell"},
+    "macrophage": {"Macrophage/monocyte"},
+    "fibroblast reticular cell 1": {"Fibroblast"},
+    "fibroblast reticular cell 2": {"Fibroblast"},
+    "pericyte": {"Pericyte", "Smooth muscle"},
+    "plasma cell": {"Plasma cell"},
+    "dendritic cells": {"Dendritic cell"},
+}
+
+TYPE_LABEL_MAPS = {
+    "merfish": _merfish_map(),
+    "slideseqv2": SLIDESEQ_LABEL_MAP,
+    "cosmx_human_lymph_node": COSMX_LYMPH_NODE_LABEL_MAP,
+}
 
 # Datasets from other platforms (`scripts/fetch_platform_datasets.py`).
 # `label`: a published per-cell label to score against, if any.
@@ -86,6 +109,10 @@ PLATFORM_DATASETS: dict[str, dict] = {
     "cytassist_ff_mouse_brain": {"platform": "Visium CytAssist FF", "tissue": "brain", "label": None},
     "visium_hd_mouse_brain": {"platform": "Visium HD (16 um)", "tissue": "brain", "label": None},
     "visium_hd_human_lung": {"platform": "Visium HD (16 um)", "tissue": "lung", "label": None},
+    # Bruker CosMx SMI, from its public bucket (AtoMx flat files).
+    "cosmx_human_lymph_node": {"platform": "CosMx 6K", "tissue": "lymph node", "label": "cell_type"},
+    "cosmx_human_frontal_cortex": {"platform": "CosMx 6K", "tissue": "brain", "label": None},
+    "cosmx_human_breast": {"platform": "CosMx WTx + protein", "tissue": "breast", "label": None},
 }
 SQUIDPY_PLATFORMS = {
     "merfish": "MERFISH",
@@ -293,7 +320,9 @@ def top_marker_overlap(adata, tissue: str | None, *, n_top: int = 10) -> list[st
     return [call.get(labels.get(cell)) for cell in adata.obs_names]
 
 
-def compare_cell_typing(name: str, data_dir: Path, *, max_cells: int, seed: int) -> dict:
+def compare_cell_typing(name: str, data_dir: Path, *, max_cells: int, seed: int, c2s: bool = False) -> dict:
+    """B: cell typing against published labels. `c2s` adds C2S-Scale
+    (`benchmark/c2s.py`, zero-shot, needs a GPU and its weights)."""
     from nexus_agent.analysis.annotation import annotate_cells
 
     spec = spec_for(name)
@@ -301,7 +330,7 @@ def compare_cell_typing(name: str, data_dir: Path, *, max_cells: int, seed: int)
     truth = adata.obs[spec["label"]].astype(str).to_numpy()
     label_map = TYPE_LABEL_MAPS.get(name) or {t: m for t in set(truth) if (m := allen_types(t))}
     nexus, _conf, _clusters, _r = annotate_cells(adata, spec["tissue"])
-    return {
+    result = {
         "dataset": name,
         "seed": seed,
         "methods": {
@@ -310,6 +339,21 @@ def compare_cell_typing(name: str, data_dir: Path, *, max_cells: int, seed: int)
             "agent_style_top_markers": _score(truth, top_marker_overlap(adata, spec["tissue"]), label_map),
         },
     }
+    if c2s:
+        import time
+        from collections import Counter
+
+        from nexus_agent.analysis.species import resolve_species
+        from nexus_agent.benchmark.c2s import c2s_cell_types
+
+        started = time.perf_counter()
+        called, answers = c2s_cell_types(adata, resolve_species(adata.var_names))
+        result["methods"]["c2s_scale_2b"] = {
+            **_score(truth, called, label_map),
+            "seconds": time.perf_counter() - started,
+            "top_answers": Counter(answers).most_common(15),
+        }
+    return result
 
 
 def annotation_calibration(name: str, data_dir: Path, *, max_cells: int, seed: int) -> dict:

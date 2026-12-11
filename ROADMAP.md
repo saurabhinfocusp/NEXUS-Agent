@@ -753,6 +753,52 @@ are also accepted as an upload, loose or zipped.
       analyses it, and the morphology stains (`obsm["morphology_stains"]`)
       aren't used by Vision; there is no CosMx image.
 
+**Imaging-based platforms, native exports** (`data/native_formats.py`:
+CosMx flat files, Xenium `cell_feature_matrix.h5` + `cells.csv.gz`/
+`cells.parquet`, MERSCOPE `cell_by_gene.csv` + `cell_metadata.csv`;
+loose or zipped, in the upload and the fetcher alike).
+
+- [x] Xenium reader checked on six real 10x output bundles: same cells and
+      coordinates as the fetched data, 1-9 s per bundle (709k cells).
+- [x] A native Xenium bundle (Prime 5K mouse brain, 63,173 cells x 5,006
+      genes) uploaded through the webapp ran the full graph to `pass`.
+- [x] End to end, 3,000 cells each, reports saved to
+      `examples_out/reports/<dataset>/`: 12/12 `pass` on every
+      imaging-based dataset -- Xenium (3), Xenium Prime 5K (3), CosMx (3),
+      MERFISH (Moffitt, Allen) and seqFISH; QC passing on all, Analyst
+      confidence 0.39-0.79, Spatial 0.45-0.83
+      (`examples_out/comparison_imaging_e2e.json`,
+      `comparison_cosmx_e2e.json`).
+- [ ] MERSCOPE is tested on synthetic files only: Vizgen's public data
+      needs a Google Cloud account (anonymous reads return 403).
+- [ ] The platforms' own images (DAPI/morphology stains, CosMx
+      immunofluorescence) are not used: Vision expects an H&E-like RGB
+      image, and fusion needs image cells matched to expression cells.
+      CosMx stain intensities are kept in `obsm["morphology_stains"]`.
+- [ ] Protein-imaging platforms (CODEX/PhenoCycler, IMC, CosMx protein
+      alone) are out of scope: the agents analyse RNA counts.
+
+**A cell language model as a zero-shot typer** (`benchmark/c2s.py`;
+`scripts/run_comparison.py ... --experiments B --c2s`;
+`examples_out/comparison_c2s.json`, Supplementary Table 19). C2S-Scale
+(Gemma-2 2B) given each cell's genes ranked by expression, scored like the
+other experiment-B methods (2,000 cells x 3 seeds; correct of all):
+
+| dataset | markers | agent-style | C2S-Scale 2B |
+|---|---|---|---|
+| Moffitt MERFISH | 0.75 | 0.86 | 0.50 |
+| Allen MERFISH | 0.93 | 0.80 | 0.61 |
+| Slide-seqV2 | 0.34 | 0.45 | 0.45 |
+| CosMx 6K lymph node | 0.58 | 0.62 | 0.63 |
+
+- [x] Not adopted: clearly worse on both mouse MERFISH panels, level with
+      the agent-style baseline elsewhere; on the lymph node it calls 74%
+      of cells B cells. It stays a benchmark baseline only (GPU, ~6 GB of
+      weights); no agent uses it.
+- [ ] Mouse gene symbols must be upper-cased (in their own case it called
+      75% of brain cells "thymocyte"); that choice was made on a 300-cell
+      Moffitt pilot, i.e. on benchmark data.
+
 **Every open 10x chemistry with an image** (`fetch_platform_datasets.py`
 now also fetches Xenium Prime 5K skin/lymph node/mouse brain, Visium v1
 fresh-frozen and FFPE, CytAssist FFPE/fresh-frozen and Visium HD at 16 um
