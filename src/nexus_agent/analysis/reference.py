@@ -42,6 +42,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import numpy as np
+import pandas as pd
 import scipy.sparse as sp
 
 MIN_SHARED_GENES = 20
@@ -176,7 +177,12 @@ def label_columns(reference) -> list[str]:
     with between 2 and `MAX_LABEL_CATEGORIES` distinct values."""
     out = []
     for name, column in reference.obs.items():
-        if not (column.dtype == object or str(column.dtype) in ("category", "string")):
+        # pandas 3 gives text columns the `str` dtype, pandas 2 `object`.
+        if not (
+            pd.api.types.is_object_dtype(column)
+            or pd.api.types.is_string_dtype(column)
+            or isinstance(column.dtype, pd.CategoricalDtype)
+        ):
             continue
         if 2 <= column.nunique(dropna=True) <= MAX_LABEL_CATEGORIES:
             out.append(str(name))
