@@ -9,7 +9,15 @@ count was fixed whatever the tissue. Here:
    al., Nat. Genet. 2024): each cell's expression PCs are concatenated with
    the mean PCs of its spatial neighbours, weighted `sqrt(1-l)` and
    `sqrt(l)` with `l = SPATIAL_WEIGHT`. A high weight groups cells by the
-   neighbourhood they sit in, which is what a domain is.
+   neighbourhood they sit in; a low one mostly by their own expression,
+   with the neighbourhood smoothing it. The weight was 0.8 (BANKSY's
+   domain setting) and is 0.2 (BANKSY's cell-typing setting): chosen on a
+   development half of the labelled benchmark datasets and confirmed on
+   the held-out half (`benchmark/splits.py`, `scripts/tune_niches.py`;
+   held-out mean ARI 0.30 -> 0.38, better on 12 of 16; spot data 0.26 ->
+   0.30, cell data 0.38 -> 0.57). The shuffled-coordinate control below
+   still separates real from shuffled tissue at 0.2 (36/37 real datasets
+   structured, 0/37 shuffled).
 2. **Louvain community detection** on a kNN graph of those features
    (`N_NEIGHBORS`, resolution `DOMAIN_RESOLUTION`), as BANKSY itself
    clusters them (Leiden there; networkx's Louvain here, since leidenalg
@@ -48,7 +56,7 @@ import numpy as np
 
 # BANKSY's recommended weight for domain finding (0.2 is its cell-typing
 # setting).
-SPATIAL_WEIGHT = 0.8
+SPATIAL_WEIGHT = 0.2
 DOMAIN_RESOLUTION = 0.5
 N_NEIGHBORS = 15
 MIN_CELLS_FOR_DOMAINS = 6
@@ -163,6 +171,33 @@ def louvain(
     return labels
 
 
+def leiden(
+    features: np.ndarray, *, resolution: float = DOMAIN_RESOLUTION, n_neighbors: int = N_NEIGHBORS, seed: int = 0
+) -> np.ndarray:
+    """Leiden communities (RB configuration model, as Scanpy's `leiden`) of
+    the same symmetrized kNN graph `louvain` uses, labelled 0..k-1 by
+    decreasing size. Leiden guarantees connected communities, which
+    Louvain does not."""
+    import igraph as ig
+    import leidenalg
+    import scipy.sparse as sp
+    from sklearn.neighbors import kneighbors_graph
+
+    n = features.shape[0]
+    if n < 3:
+        return np.zeros(n, dtype=int)
+    graph = kneighbors_graph(features, n_neighbors=min(n_neighbors, n - 1), include_self=False)
+    graph = sp.triu(graph.maximum(graph.T), k=1).tocoo()
+    g = ig.Graph(n=n, edges=list(zip(graph.row.tolist(), graph.col.tolist())), directed=False)
+    partition = leidenalg.find_partition(
+        g, leidenalg.RBConfigurationVertexPartition, resolution_parameter=resolution, seed=seed
+    )
+    raw = np.asarray(partition.membership)
+    order = sorted(np.unique(raw), key=lambda c: -(raw == c).sum())
+    remap = {c: i for i, c in enumerate(order)}
+    return np.array([remap[c] for c in raw], dtype=int)
+
+
 def _fold_small(features: np.ndarray, labels: np.ndarray, min_size: int = MIN_CELLS_PER_DOMAIN) -> np.ndarray:
     """Merge communities under `min_size` cells into the domain with the
     nearest centroid, then relabel 0..k-1 by decreasing size."""
@@ -263,7 +298,7 @@ def detect_domains(adata, *, with_controls: bool = True) -> DomainResult:
     }
     result.reasoning.append(
         f"{k} spatial domain(s) from Louvain (resolution {DOMAIN_RESOLUTION}) on a {N_NEIGHBORS}-NN graph of "
-        f"expression PCs + neighbourhood-mean PCs (spatial weight {SPATIAL_WEIGHT}, as in BANKSY); communities "
+        f"expression PCs + neighbourhood-mean PCs (spatial weight {SPATIAL_WEIGHT}; BANKSY-style); communities "
         f"under {MIN_CELLS_PER_DOMAIN} cells folded into the nearest domain; silhouette {result.silhouette_by_k[k]:.2f}"
     )
     result.coherence = coherence(labels, adjacency)

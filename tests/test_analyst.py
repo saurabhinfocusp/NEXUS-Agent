@@ -282,3 +282,23 @@ def test_pretrained_base_refuses_embeddings_from_another_encoder(monkeypatch):
             _run_fused(monkeypatch)  # the fixture's cells say embedding_model_version="test-stub"
     finally:
         analyst._load_pretrained_base.cache_clear()
+
+
+def test_fused_path_runs_the_expression_null_control(monkeypatch):
+    """An image does not exempt the fused path from the expression-structure
+    test that withholds claims on structureless data."""
+    _claims, _confidence, _reasoning, _provenance, _population, fusion = _run_fused(monkeypatch)
+    assert "expression_structure" in fusion  # analyst_node moves it to payload["annotation"]
+
+
+def test_fused_path_aligns_spot_level_vision_by_barcode(monkeypatch):
+    state, adata, _population = _two_population_inputs()
+    payload = state["history"][0].payload
+    for cell, name in zip(payload["cells"], adata.obs_names):
+        cell["cell_id"] = name
+    payload["cells"] = payload["cells"][::-1]  # Vision's order need not be the matrix's
+    payload["resolution"] = {"mode": "spots"}
+    monkeypatch.setattr("nexus_agent.data.object_store.get_anndata", lambda uri: adata)
+    monkeypatch.setattr("nexus_agent.learning.celltyping.latest_promoted_checkpoint_bytes", lambda dsn: None)
+    claims, *_ = _ingest_and_fuse(state, "s3://fake/expr.h5ad", vision_ran=True)
+    assert [c.cell_id for c in claims] == list(adata.obs_names)

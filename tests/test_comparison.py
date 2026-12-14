@@ -150,3 +150,45 @@ def test_delete_run_rows_touches_only_its_run_and_never_the_audit_table(monkeypa
     assert set(deleted) == set(comparison.BENCHMARK_RUN_TABLES)
     assert "governance_audit" not in comparison.BENCHMARK_RUN_TABLES
     assert all(params == ("run-1",) and "WHERE run_id = %s" in query for query, params in executed)
+
+
+def test_ontology_types_matches_whole_words():
+    from nexus_agent.benchmark.comparison import ontology_types
+
+    assert ontology_types("malignant cell") is None  # not "t cell"
+    assert ontology_types("exhausted T cell") == {"T cell"}
+    assert ontology_types("mature NK T cell") == {"T cell", "NK cell"}
+    assert ontology_types("oligodendrocyte precursor cell") == {"Oligodendrocyte", "Oligodendrocyte precursor"}
+    assert ontology_types("kidney proximal convoluted tubule epithelial cell") == {"Proximal tubule"}
+    assert ontology_types("neuron") == {"Excitatory neuron", "Inhibitory neuron"}
+    assert ontology_types("leukocyte") is None
+
+
+def test_ontology_label_map_drops_types_the_tissue_list_cannot_name():
+    from nexus_agent.benchmark.comparison import label_map_for
+
+    truth = ["hepatocyte", "neuron", "malignant cell", "T cell"]
+    label_map = label_map_for("slideseq_human_liver_metastasis", truth, "liver")
+    assert set(label_map) == {"hepatocyte", "T cell"}  # the liver list has no neurons
+
+
+def test_compare_niches_scores_only_annotated_spots(monkeypatch):
+    from nexus_agent.analyst.ingestion import normalize, spatial_knn_graph
+    from nexus_agent.benchmark import comparison as cmp
+
+    rng = np.random.default_rng(0)
+    n = 120
+    x = rng.poisson(1.0, size=(n, 30)).astype(np.float32)
+    x[:60, :10] += 8
+    adata = _adata(x, [f"G{i}" for i in range(30)])
+    adata.obsm["spatial"] = np.c_[np.r_[np.zeros(60), np.ones(60) * 50] + rng.normal(size=n), rng.normal(size=n) * 5]
+    region = np.array(["A"] * 60 + ["B"] * 60, dtype=object)
+    region[::7] = "nan"  # unannotated spots
+    adata.obs["region"] = region
+    normalize(adata)
+    spatial_knn_graph(adata)
+    monkeypatch.setattr(cmp, "_prepared", lambda *a, **k: adata)
+    monkeypatch.setitem(cmp.PLATFORM_DATASETS, "_toy", {"platform": "Visium", "tissue": None, "label": "region"})
+    out = cmp.compare_niches("_toy", None, max_cells=0, seed=0)
+    assert out["n_labels"] == 2 and out["n_scored"] == n - len(range(0, n, 7))
+    assert out["methods"]["nexus_oracle_k"]["ari"] > 0.8

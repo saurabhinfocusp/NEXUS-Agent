@@ -435,3 +435,47 @@ def test_tissue_aliases_resolve(tissue):
 
     types = candidate_types(tissue)
     assert "Astrocyte" in types
+
+
+def test_a_named_but_unknown_tissue_offers_only_types_common_to_all_tissues():
+    # "aorta" used to fall back to every compartment, so brain neurons,
+    # hepatocytes and kidney tubule cells competed in an aorta.
+    from nexus_agent.analysis.annotation import candidate_compartments, candidate_types
+
+    types = candidate_types("aorta")
+    assert {"Smooth muscle", "Endothelial", "Fibroblast", "Macrophage/monocyte"} <= set(types)
+    assert not {"Excitatory neuron", "Hepatocyte", "Proximal tubule"} & set(types)
+    assert candidate_compartments("aorta") == ["epithelial", "vascular", "stromal", "immune"]
+    # No tissue given: nothing can be ruled out.
+    assert "Hepatocyte" in candidate_types(None)
+    # Neural tissues not literally called "brain" keep their neurons.
+    assert "Excitatory neuron" in candidate_types("spinal cord")
+
+
+def test_leiden_finds_the_same_domains_as_louvain_on_clear_structure():
+    from sklearn.metrics import adjusted_rand_score
+
+    from nexus_agent.analysis.spatial_domains import _pcs, augmented_features, leiden, louvain
+
+    adata = _regions_adata(n_regions=3)
+    features = augmented_features(_pcs(adata), adata.obsp["spatial_connectivities"])
+    a, b = leiden(features), louvain(features)
+    assert len(set(a.tolist())) == 3
+    assert adjusted_rand_score(a, b) == 1.0
+    # Labelled 0..k-1 by decreasing size.
+    sizes = [int((a == c).sum()) for c in range(3)]
+    assert sizes == sorted(sizes, reverse=True)
+
+
+def test_benchmark_split_is_fixed_disjoint_and_covers_every_cohort():
+    from nexus_agent.benchmark.splits import COHORTS, DEV, HELDOUT, RESOLUTION, _split
+
+    assert (DEV, HELDOUT) == _split()  # depends on the names only
+    assert not set(DEV) & set(HELDOUT)
+    assert set(DEV) | set(HELDOUT) == set(RESOLUTION)
+    for names in COHORTS.values():
+        assert set(names) & set(DEV)
+        if len(names) > 1:
+            assert set(names) & set(HELDOUT)
+    # Pinned: moving a dataset after seeing scores would defeat the split.
+    assert {"allen_merfish_brain", "merfish", "visium_hne_adata", "her2st_c1"} <= set(HELDOUT)

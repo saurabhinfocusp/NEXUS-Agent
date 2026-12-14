@@ -63,7 +63,10 @@ from nexus_agent.analysis.species import symbol_key
 _MARKERS_PATH = Path(__file__).parent / "cell_markers.json"
 ANNOTATION_MAX_FDR = 0.05
 MIN_MEASURED_MARKERS = 2
-MIN_GROUP_SCORE = 0.2
+# 0.2 until the development/held-out tuning (`scripts/tune_annotation.py`):
+# 0.1 named more cells at the same precision on the development half and
+# changed nothing measurable on the held-out half.
+MIN_GROUP_SCORE = 0.1
 MIN_MARGIN = 0.1
 MIN_EVIDENCE_GENES = 1
 N_BOOTSTRAP = 50
@@ -93,7 +96,11 @@ def normalize_tissue(tissue: str | None) -> str | None:
     if not tissue:
         return None
     key = tissue.strip().lower()
-    aliases = {"hypothalamus": "brain", "cortex": "brain", "hippocampus": "brain", "cerebellum": "brain", "pbmc": "blood"}
+    aliases = {
+        "hypothalamus": "brain", "cortex": "brain", "hippocampus": "brain", "cerebellum": "brain",
+        "spinal cord": "brain", "brainstem": "brain", "midbrain": "brain", "thalamus": "brain", "striatum": "brain",
+        "olfactory bulb": "brain", "pbmc": "blood",
+    }
     return aliases.get(key, key)
 
 
@@ -106,11 +113,41 @@ def known_tissues() -> list[str]:
     return sorted(_database()["tissues"])
 
 
-def candidate_types(tissue: str | None) -> dict[str, list[str]]:
-    """`{cell_type or "type|subprogram": markers}` for the tissue (every type
-    when unknown). Use `parent_type` for the reported name."""
+# Compartments found in essentially every organ. A tissue the database does
+# not list (aorta, ovary, thymus, ...) is scored against these only:
+# offering every compartment let brain neurons, hepatocytes and kidney
+# tubule cells compete in an aorta, and most clusters then failed the
+# margin test (Slide-seqV2 aorta: 9% of beads named).
+GENERIC_COMPARTMENTS = ("epithelial", "vascular", "stromal", "immune")
+
+
+def candidate_compartments(tissue: str | None) -> list[str]:
+    """The compartments scored for `tissue`: its own list when the database
+    knows it, `GENERIC_COMPARTMENTS` when it is named but unknown, every
+    compartment when no tissue is given (nothing can be ruled out)."""
     db = _database()
-    compartments = db["tissues"].get(normalize_tissue(tissue) or "", list(db["compartments"]))
+    key = normalize_tissue(tissue)
+    if key in db["tissues"]:
+        return list(db["tissues"][key])
+    if key is None:
+        return list(db["compartments"])
+    return [c for c in GENERIC_COMPARTMENTS if c in db["compartments"]]
+
+
+def _tissue_note(tissue: str | None) -> str:
+    if not tissue:
+        return "tissue unspecified, all types"
+    if normalize_tissue(tissue) in _database()["tissues"]:
+        return f"tissue: {tissue}"
+    return (f"tissue '{tissue}' is not in the marker database, so only types common to all tissues "
+            f"({', '.join(candidate_compartments(tissue))}) were considered")
+
+
+def candidate_types(tissue: str | None) -> dict[str, list[str]]:
+    """`{cell_type or "type|subprogram": markers}` for the tissue
+    (`candidate_compartments`). Use `parent_type` for the reported name."""
+    db = _database()
+    compartments = candidate_compartments(tissue)
     out: dict[str, list[str]] = {}
     for compartment in compartments:
         out.update(db["compartments"][compartment])
@@ -346,7 +383,7 @@ def annotate_cells(adata, tissue: str | None) -> tuple[list[str | None], np.ndar
     named = sum(1 for t in cell_types if t)
     reasoning = [
         f"expression-only annotation: KMeans into {k} clusters on expression PCs; each cluster named after the "
-        f"canonical-marker score (tissue: {tissue or 'unspecified, all types'}) that is >= {MIN_GROUP_SCORE} SD "
+        f"canonical-marker score ({_tissue_note(tissue)}) that is >= {MIN_GROUP_SCORE} SD "
         f"above the sample, beats the runner-up by {MIN_MARGIN}, is significant vs other cells (BH FDR < "
         f"{ANNOTATION_MAX_FDR}) and is backed by >= 1 significant marker; {named}/{n} cells named; a cell's "
         f"confidence = share of its {CONFIDENCE_NEIGHBORS} nearest cells (expression space) whose own top-scoring "

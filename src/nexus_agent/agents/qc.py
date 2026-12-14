@@ -156,25 +156,18 @@ def image_qc_metrics(image):
     """Laplacian-variance focus score and Otsu tissue coverage of an image
     array (grey or RGB). Returns (metrics dict, quality score in [0, 1])."""
     from skimage.color import rgb2gray
-    from skimage.filters import laplace, threshold_otsu
+    from skimage.filters import laplace
+
+    from nexus_agent.vision.spots import tissue_mask
 
     image = np.asarray(image)
     if image.ndim == 3 and image.shape[-1] == 4:
         image = image[..., :3]
     gray = rgb2gray(image) if image.ndim == 3 else image.astype(float)
     focus_score = float(laplace(gray).var())
-    try:
-        threshold = threshold_otsu(gray)
-        # Fluorescence: tissue is the bright side. Brightfield (H&E): the
-        # slide background is bright and tissue dark. The image border is
-        # mostly background either way, so it decides which side is tissue.
-        border = np.concatenate([gray[0], gray[-1], gray[:, 0], gray[:, -1]])
-        tissue = gray < threshold if np.median(border) > threshold else gray > threshold
-        coverage = float(tissue.mean())
-    except ValueError:
-        # Otsu needs at least two distinct intensities; a flat/blank image
-        # has zero tissue coverage by construction.
-        coverage = 0.0
+    # Fluorescence: tissue is the bright side; brightfield (H&E): the dark
+    # side. A flat/blank image has zero coverage by construction.
+    coverage = float(tissue_mask(image).mean())
 
     score = 1.0 if focus_score >= QC_MIN_FOCUS_SCORE else focus_score / QC_MIN_FOCUS_SCORE
     score = max(0.0, min(1.0, score))

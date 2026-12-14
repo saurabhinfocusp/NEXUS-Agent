@@ -31,7 +31,9 @@ def _clean():
     ("agent", "uri", "mode", "allowed"),
     [
         (A.VISION, INPUTS["image"], "read", True),
-        (A.VISION, INPUTS["expression"], "read", False),  # Vision has no business with expression
+        # Spot-level Vision reads the expression file's spot positions (vision/spots.py).
+        (A.VISION, INPUTS["expression"], "read", True),
+        (A.VISION, "s3://bkt/checkpoints/c/checkpoint.pt", "read", False),
         (A.BIOLOGY, INPUTS["image"], "read", False),
         (A.ANALYST, "s3://bkt/catalog/marker_set/x/abc.json", "read", True),
         (A.ANALYST, "s3://bkt/checkpoints/c/checkpoint.pt", "read", True),
@@ -63,7 +65,7 @@ def test_an_out_of_scope_read_stops_the_run_even_if_the_agent_swallows_it(monkey
 
     def nosy_vision(state):
         try:
-            object_store.get_anndata(state["expression_uri"])
+            object_store.get_bytes("s3://bkt/checkpoints/c/checkpoint.pt")
         except Exception:
             pass  # a typical best-effort handler
         return {}

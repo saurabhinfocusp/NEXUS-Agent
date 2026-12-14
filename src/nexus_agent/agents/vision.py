@@ -1,7 +1,10 @@
 """Vision Specialist Agent (Constitution Art. III §1, Art. XII §2).
 
 Owns all image-derived evidence: segmentation, morphological feature
-extraction, and image encoding. When `state["image_uri"]` is set, this runs
+extraction, and image encoding. For Visium-family data whose spots are
+registered to the image (Space Ranger scale factors), it embeds the patch
+under each spot instead of segmenting cells (`vision/spots.py`), so fusion
+gets one morphology vector per expression row. When `state["image_uri"]` is set, this runs
 the real model stack (CellPose segmentation + the configured embedder --
 OmiCLIP by default, VGG16 or DINOv2 -- `vision/segmentation.py`,
 `vision/embedding.py::get_embedder`); otherwise it
@@ -51,7 +54,7 @@ def _stub_cell_record() -> VisionCellRecord:
     )
 
 
-def _segment_and_embed(image_uri: str) -> tuple[list[VisionCellRecord], dict[str, float], float, list[str]]:
+def _segment_and_embed(image_uri: str, image: np.ndarray | None = None) -> tuple[list[VisionCellRecord], dict[str, float], float, list[str]]:
     """Real Phase 3 path: fetch the image from object storage, segment with
     CellPose, embed every cell crop in one batch with the configured
     embedder (Art. XII §2 as amended in v1.3), and build real
@@ -66,7 +69,8 @@ def _segment_and_embed(image_uri: str) -> tuple[list[VisionCellRecord], dict[str
         segment_cells_with_probability,
     )
 
-    image = get_array(image_uri)
+    if image is None:
+        image = get_array(image_uri)
     label_mask, cell_probability = segment_cells_with_probability(image)
     cell_infos = cells_from_mask(label_mask)
 
@@ -110,12 +114,78 @@ def _segment_and_embed(image_uri: str) -> tuple[list[VisionCellRecord], dict[str
     return records, per_cell, confidence, reasoning
 
 
+def _spot_geometry(state: RunState, image: np.ndarray):
+    """Spot registration for Visium-family data (`vision/spots.py`), or None
+    when there is no expression file, it isn't spot-based, or the spots
+    would be too coarse in this image to carry morphology."""
+    expression_uri = state.get("expression_uri")
+    if not expression_uri:
+        return None, None
+    from nexus_agent.data.object_store import get_anndata
+    from nexus_agent.vision.spots import MIN_SPOT_DIAMETER_PX, spot_geometry
+
+    adata = get_anndata(expression_uri)
+    geometry = spot_geometry(adata, image.shape)
+    if geometry is None or geometry.diameter_px < MIN_SPOT_DIAMETER_PX:
+        return None, geometry
+    return adata, geometry
+
+
+def _embed_spots(image: np.ndarray, image_uri: str, adata, geometry):
+    """Spot-level path: the patch under each registered spot, embedded and
+    keyed by the spot's obs name so Analyst fuses 1:1 with expression.
+    Per-spot confidence is the share of the patch that is tissue."""
+    from nexus_agent.governance.guard import raise_if_halted
+    from nexus_agent.vision.embedding import get_embedder
+    from nexus_agent.vision.spots import spot_patches, spot_tissue_fraction, square_polygon, tissue_mask
+
+    tissue = spot_tissue_fraction(tissue_mask(image), geometry)
+    raise_if_halted()
+    embedder = get_embedder()
+    embeddings = embedder.embed_patches(spot_patches(image, geometry))
+    records = [
+        VisionCellRecord(
+            cell_id=str(obs_name),
+            centroid_xy=(float(x), float(y)),
+            mask_polygon=square_polygon(float(x), float(y), geometry.diameter_px),
+            embedding_vector=embedding.tolist(),
+            embedding_model_version=embedder.model_version,
+        )
+        for obs_name, (x, y), embedding in zip(adata.obs_names, geometry.centres_xy, embeddings)
+    ]
+    per_spot = {r.cell_id: float(t) for r, t in zip(records, tissue)}
+    confidence = float(tissue.mean())
+    reasoning = [
+        f"spot-level Vision: {len(records)} spot patch(es) of {geometry.diameter_px:.0f} px from {image_uri} "
+        f"({geometry.image_level} image, scale {geometry.scale:.4g} from Space Ranger's scale factors); "
+        "spots are registered to the image by the platform's fiducial alignment, which is not re-measured here",
+        f"embedded via {embedder.model_version}",
+        f"confidence = share of each spot's patch that is tissue (Otsu): mean {confidence:.2f}, "
+        f"{(tissue < 0.5).mean():.0%} of spots under half tissue",
+    ]
+    return records, per_spot, confidence, reasoning, {
+        "mode": "spots", "image_level": geometry.image_level, "scale": geometry.scale,
+        "spot_diameter_px": geometry.diameter_px, "registration": "space_ranger_scalefactors",
+    }
+
+
 def vision_node(state: RunState) -> dict:
     to_agent = AgentName.ANALYST if AgentName.ANALYST in state["subtask_plan"] else AgentName.CRITIC
     image_uri = state.get("image_uri")
+    resolution = None
 
     if image_uri:
-        cells, cell_confidence, confidence, reasoning = _segment_and_embed(image_uri)
+        from nexus_agent.data.object_store import get_array
+
+        image = get_array(image_uri)
+        adata, geometry = _spot_geometry(state, image)
+        if adata is not None:
+            cells, cell_confidence, confidence, reasoning, resolution = _embed_spots(image, image_uri, adata, geometry)
+        else:
+            cells, cell_confidence, confidence, reasoning = _segment_and_embed(image_uri, image)
+            if geometry is not None:
+                reasoning.insert(0, f"spots are {geometry.diameter_px:.1f} px across in this image, too coarse to embed; "
+                                    "segmented cells instead")
     else:
         cells = [_stub_cell_record()]
         cell_confidence = {}
@@ -132,6 +202,9 @@ def vision_node(state: RunState) -> dict:
             # `cells` rather than inside each record: the per-cell record is
             # Art. XII §2's fixed output contract.
             "cell_confidence": cell_confidence,
+            # {"mode": "spots", ...} when `cells` are registered Visium spots
+            # keyed by obs name; absent for segmented cells.
+            **({"resolution": resolution} if resolution else {}),
             "reasoning": reasoning,
         },
         confidence=confidence,

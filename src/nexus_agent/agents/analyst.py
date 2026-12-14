@@ -298,13 +298,27 @@ def _ingest_and_fuse(state: RunState, expression_uri: str, vision_ran: bool):
     from nexus_agent.data.object_store import get_anndata
 
     adata = get_anndata(expression_uri)
+    if vision_ran:
+        # The fused path's claims are expression-derived too: the same null
+        # control, on counts before normalization.
+        _test_expression_structure(adata)
     normalize(adata)
 
     if not vision_ran:
         claims, confidence, reasoning, _annotation = _annotate_expression_only(state, adata, expression_uri)
         return claims, confidence, reasoning, [], None
 
-    vision_cells = _last_vision_message(state).payload["cells"]  # list[dict], VisionCellRecord.model_dump()
+    vision_payload = _last_vision_message(state).payload
+    vision_cells = vision_payload["cells"]  # list[dict], VisionCellRecord.model_dump()
+    spot_level = (vision_payload.get("resolution") or {}).get("mode") == "spots"
+    if spot_level:
+        # Spot-level Vision keyed each record by its spot's obs name
+        # (vision/spots.py): align on that, not on row order.
+        by_id = {cell["cell_id"]: cell for cell in vision_cells}
+        missing = [name for name in adata.obs_names if name not in by_id]
+        if missing:
+            raise ValueError(f"{len(missing)} spot(s) in {expression_uri!r} have no Vision patch (e.g. {missing[0]!r})")
+        vision_cells = [by_id[name] for name in adata.obs_names]
 
     if "spatial" not in adata.obsm:
         if len(vision_cells) != adata.n_obs:
@@ -342,6 +356,8 @@ def _ingest_and_fuse(state: RunState, expression_uri: str, vision_ran: bool):
     active = active_fusion_base(morphology_version)
     fusion_model, projector, fusion_space_id = active.model, active.projector, active.space_id
     base_reasoning = [f"fusion base: {active.base_id}; morphology encoder: {morphology_version}"]
+    if spot_level:
+        base_reasoning.append(f"morphology per Visium spot ({len(vision_cells)} spots), matched to expression by spot barcode")
     expression_features = None
     if projector is not None:
         coverage = projector.gene_coverage(adata.var_names)
@@ -353,6 +369,14 @@ def _ingest_and_fuse(state: RunState, expression_uri: str, vision_ran: bool):
     else:
         base_reasoning.append("untrained fixed-seed weights: the fused representation carries no learned biology")
     fusion_status = {"base_id": active.base_id, "space_id": fusion_space_id, "trained": active.trained}
+    structure = adata.uns.get("nexus_expression_structure")
+    if structure is not None:
+        fusion_status["expression_structure"] = structure  # moved to payload["annotation"] by analyst_node
+        if structure.get("structured") is False:
+            base_reasoning.append(
+                "expression-structure test failed: the leading principal component is no larger than after "
+                "permuting each gene across cells, so these claims are withheld"
+            )
     fused_records = fuse(vision_cells, adata, model=fusion_model, expression_features=expression_features)
 
     # Phase 5 (Art. XII §6): predict cell_type from the latest *promoted*
@@ -508,6 +532,9 @@ def analyst_node(state: RunState) -> dict:
         claims, confidence, reasoning, provenance_records, fusion_status = _ingest_and_fuse(
             state, expression_uri, vision_ran
         )
+        if fusion_status and "expression_structure" in fusion_status:
+            # Where Critic and the report read it (agents/common.py::structure_withheld).
+            annotation = {"expression_structure": fusion_status.pop("expression_structure")}
     else:
         claims = [_stub_claim(provisional=not vision_ran)]
         confidence, reasoning = resolve_stub_confidence(state, AgentName.ANALYST, default=0.5, retry_confidence=0.6)

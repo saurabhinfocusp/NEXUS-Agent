@@ -114,6 +114,55 @@ PLATFORM_DATASETS: dict[str, dict] = {
     "cosmx_human_frontal_cortex": {"platform": "CosMx 6K", "tissue": "brain", "label": None},
     "cosmx_human_breast": {"platform": "CosMx WTx + protein", "tissue": "breast", "label": None},
 }
+# CZ CELLxGENE Discover's curated spatial collections (one dataset per
+# collection; `scripts/fetch_platform_datasets.py::CELLXGENE`). Slide-seqV2
+# and MERFISH carry the authors' per-cell types in Cell Ontology terms
+# (`label_scheme`), scored by experiment B through `ontology_types`. A
+# Visium spot's `cell_type` there is its dominant deconvolved type -- a
+# model output, not ground truth -- so Visium sets are scored only against
+# an expert region annotation (pathologist, histology or anatomy), kept as
+# obs["region"]; the rest have none and run end to end only.
+_ONTOLOGY = {"label": "cell_type", "label_scheme": "cell_ontology"}
+PLATFORM_DATASETS.update({
+    "slideseq_human_lymph_node_melanoma": {"platform": "Slide-seqV2", "tissue": "lymph node", **_ONTOLOGY},
+    "slideseq_human_liver_metastasis": {"platform": "Slide-seqV2", "tissue": "liver", **_ONTOLOGY},
+    "slideseq_human_kidney": {"platform": "Slide-seqV2", "tissue": "kidney", **_ONTOLOGY},
+    "slideseq_human_aorta": {"platform": "Slide-seqV2", "tissue": "aorta", **_ONTOLOGY},
+    "slideseq_mouse_ovary": {"platform": "Slide-seqV2", "tissue": "ovary", **_ONTOLOGY},
+    # 17 embryonic lineages, ~1% of beads in a type the marker list names.
+    "slideseq_mouse_embryo": {"platform": "Slide-seqV2", "tissue": "embryo", "label": None},
+    "merfish_mouse_brain_aging": {"platform": "MERFISH (aging atlas)", "tissue": "brain", **_ONTOLOGY},
+    "merfish_mouse_motor_cortex": {"platform": "MERFISH (MOp)", "tissue": "brain", **_ONTOLOGY},
+    "visium_human_breast_tnbc": {"platform": "Visium", "tissue": "breast", "label": "region"},
+    "visium_human_breast_idc": {"platform": "Visium", "tissue": "breast", "label": "region"},
+    "visium_human_colorectal": {"platform": "Visium", "tissue": "intestine", "label": "region"},
+    "visium_human_thymus": {"platform": "Visium", "tissue": "thymus", "label": "region"},
+    "visium_human_fetal_lung": {"platform": "Visium", "tissue": "lung", "label": "region"},
+    "visium_human_muscle": {"platform": "Visium", "tissue": "muscle", "label": "region"},
+    "visium_mouse_liver": {"platform": "Visium", "tissue": "liver", "label": "region"},
+    "visium_human_spleen": {"platform": "Visium", "tissue": "spleen", "label": None},
+    "visium_human_heart_infarct": {"platform": "Visium", "tissue": "heart", "label": None},
+    "visium_human_skin": {"platform": "Visium", "tissue": "skin", "label": None},
+    "visium_human_decidua": {"platform": "Visium", "tissue": "decidua", "label": None},
+    "visium_human_bronchus": {"platform": "Visium", "tissue": "lung", "label": None},
+    "visium_mouse_colon": {"platform": "Visium", "tissue": "intestine", "label": None},
+    "visium_mouse_thymus": {"platform": "Visium", "tissue": "thymus", "label": None},
+})
+# The sections STORM (arXiv:2604.03630) reports domain ARIs on
+# (`scripts/fetch_platform_datasets.py`): Zurich kidney/lung cancer with
+# expert tumour/normal/TLS/inflamed labels, and the 8 pathologist-annotated
+# HER2+ breast sections (legacy ST, 100 um spots).
+PLATFORM_DATASETS.update({
+    **{f"tls_kidney_kc{i}": {"platform": "Visium FFPE", "tissue": "kidney", "label": "region"} for i in (1, 2, 3)},
+    **{f"tls_lung_lc{i}": {"platform": "Visium FFPE", "tissue": "lung", "label": "region"} for i in (1, 2, 3, 4, 5)},
+    **{f"her2st_{s}": {"platform": "Spatial Transcriptomics (ST)", "tissue": "breast", "label": "region"}
+       for s in ("a1", "b1", "c1", "d1", "e1", "f1", "g2", "h1")},
+})
+# Region annotations' "not annotated" values, left out of the scoring.
+MISSING_LABELS = frozenset({
+    "", "nan", "none", "unknown", "unassigned", "not_assigned", "exclude", "artifact", "artifacts", "artefact",
+    "undetermined",
+})
 SQUIDPY_PLATFORMS = {
     "merfish": "MERFISH",
     "seqfish": "seqFISH",
@@ -154,6 +203,90 @@ def allen_types(subclass: str) -> set[str] | None:
         if key in s:
             return types
     return None
+
+
+# Cell Ontology label (CELLxGENE `cell_type`) -> the marker list's names.
+# Ordered: the first matching substring wins, so specific terms come before
+# the general ones they contain ("oligodendrocyte precursor" before
+# "oligodendrocyte", kidney tubules before "epithelial", "nk t cell" before
+# "t cell"); keys match at a word start. Left out on purpose: "malignant cell" (a tumour's lineage is
+# not a marker type), "leukocyte"/"lymphocyte" (too broad to be wrong),
+# mesangial, leptomeningeal and the ovary's and embryo's own lineages.
+_ONTOLOGY_RULES: list[tuple[str, set[str]]] = [
+    ("oligodendrocyte precursor", OLIGODENDROCYTE_LINEAGE),
+    ("oligodendrocyte", OLIGODENDROCYTE_LINEAGE),
+    ("astrocyte", {"Astrocyte"}),
+    ("microglial", {"Microglia"}),
+    ("ependymal", {"Ependymal"}),
+    ("choroid plexus", {"Choroid plexus"}),
+    ("glutamatergic", {"Excitatory neuron"}),
+    ("gabaergic", {"Inhibitory neuron"}),
+    ("medium spiny", {"Inhibitory neuron"}),
+    ("inhibitory interneuron", {"Inhibitory neuron"}),
+    ("podocyte", {"Podocyte"}),
+    ("proximal", {"Proximal tubule"}),
+    ("loop of henle", {"Loop of Henle"}),
+    ("distal convoluted", {"Distal tubule"}),
+    ("connecting tubule", {"Distal tubule", "Collecting duct principal"}),
+    ("intercalated", {"Intercalated cell"}),
+    ("collecting duct principal", {"Collecting duct principal"}),
+    ("hepatocyte", {"Hepatocyte"}),
+    ("endothelial", {"Endothelial"}),
+    ("pericyte", {"Pericyte"}),
+    ("smooth muscle", {"Smooth muscle", "Pericyte"}),
+    ("hepatic stellate", {"Fibroblast", "Pericyte"}),
+    ("fibroblast", {"Fibroblast"}),
+    ("adipocyte", {"Adipocyte"}),
+    ("plasma cell", {"Plasma cell"}),
+    ("b cell", {"B cell"}),
+    ("nk t cell", {"T cell", "NK cell"}),
+    ("natural killer", {"NK cell"}),
+    ("t cell", {"T cell"}),
+    ("t follicular helper", {"T cell"}),
+    ("macrophage", {"Macrophage/monocyte"}),
+    ("monocyte", {"Macrophage/monocyte"}),
+    ("dendritic", {"Dendritic cell"}),
+    ("mast cell", {"Mast cell"}),
+    ("neutrophil", {"Neutrophil"}),
+    ("myeloid cell", {"Macrophage/monocyte", "Dendritic cell", "Neutrophil", "Mast cell"}),
+    ("keratinocyte", {"Basal keratinocyte"}),
+    ("epithelial", {"Epithelial"}),
+]
+
+
+def ontology_types(label: str) -> set[str] | None:
+    """A Cell Ontology cell-type name -> the marker list's names, or None if
+    it isn't scorable. "neuron" alone accepts either neuron type."""
+    import re
+
+    s = label.lower()
+    if s == "neuron":
+        return {"Excitatory neuron", "Inhibitory neuron"}
+    for key, types in _ONTOLOGY_RULES:
+        # Whole words: "malignant cell" must not match "t cell".
+        if re.search(rf"\b{re.escape(key)}", s):
+            return types
+    return None
+
+
+def label_map_for(name: str, truth, tissue: str | None = None) -> dict[str, set[str]]:
+    """Published label -> acceptable marker-list types, for the labels that
+    can be scored. Ontology labels are kept only where the tissue's marker
+    list can name one of their types: a label the system cannot call would
+    count every cell as an error no method could avoid."""
+    if name in TYPE_LABEL_MAPS:
+        return TYPE_LABEL_MAPS[name]
+    if spec_for(name).get("label_scheme") == "cell_ontology":
+        from nexus_agent.analysis.annotation import candidate_types, parent_type
+
+        known = {parent_type(t) for t in candidate_types(tissue)}
+        return {t: m for t in set(truth) if (m := ontology_types(t)) and m & known}
+    return {t: m for t in set(truth) if (m := allen_types(t))}
+
+
+def scores_cell_types(name: str) -> bool:
+    """Whether experiment B applies: the labels name cell types."""
+    return name in TYPE_LABEL_MAPS or name == "allen_merfish_brain" or spec_for(name).get("label_scheme") == "cell_ontology"
 
 
 def coarse_label(label: str) -> str:
@@ -234,20 +367,26 @@ def compare_niches(name: str, data_dir: Path, *, max_cells: int, seed: int) -> d
     spec = spec_for(name)
     adata = _prepared(name, data_dir, max_cells, seed)
     truth = adata.obs[spec["label"]].astype(str).to_numpy()
+    # Every cell is clustered; only annotated ones are scored.
+    scored = np.array([t.strip().lower() not in MISSING_LABELS for t in truth])
+    truth = truth[scored]
     coarse = np.array([coarse_label(t) for t in truth])
     adjacency = adata.obsp["spatial_connectivities"]
     shuffled = _shuffled_graph(adata, seed)
     pcs = _pcs(adata)
-    out = {"dataset": name, "seed": seed, "n_labels": int(len(set(truth))), "n_coarse": int(len(set(coarse))), "methods": {}}
+    out = {
+        "dataset": name, "seed": seed, "n_labels": int(len(set(truth))), "n_coarse": int(len(set(coarse))),
+        "n_scored": int(scored.sum()), "n_cells": int(adata.n_obs), "methods": {},
+    }
     for method, fn in niche_methods(adata, len(set(truth))).items():
         started = time.time()
         labels = fn(pcs, adjacency)
         shuffled_labels = fn(pcs, shuffled)
         out["methods"][method] = {
             "k": int(len(set(labels.tolist()))),
-            "ari": float(adjusted_rand_score(truth, labels)),
-            "nmi": float(normalized_mutual_info_score(truth, labels)),
-            "ari_coarse": float(adjusted_rand_score(coarse, labels)),
+            "ari": float(adjusted_rand_score(truth, labels[scored])),
+            "nmi": float(normalized_mutual_info_score(truth, labels[scored])),
+            "ari_coarse": float(adjusted_rand_score(coarse, labels[scored])),
             "coherence": coherence(labels, adjacency),
             "coherence_gain": coherence(labels, adjacency) - coherence(shuffled_labels, shuffled),
             "seconds": round(time.time() - started, 2),
@@ -328,7 +467,7 @@ def compare_cell_typing(name: str, data_dir: Path, *, max_cells: int, seed: int,
     spec = spec_for(name)
     adata = _prepared(name, data_dir, max_cells, seed)
     truth = adata.obs[spec["label"]].astype(str).to_numpy()
-    label_map = TYPE_LABEL_MAPS.get(name) or {t: m for t in set(truth) if (m := allen_types(t))}
+    label_map = label_map_for(name, truth, spec["tissue"])
     nexus, _conf, _clusters, _r = annotate_cells(adata, spec["tissue"])
     result = {
         "dataset": name,
@@ -365,7 +504,7 @@ def annotation_calibration(name: str, data_dir: Path, *, max_cells: int, seed: i
     spec = spec_for(name)
     adata = _prepared(name, data_dir, max_cells, seed)
     truth = adata.obs[spec["label"]].astype(str).to_numpy()
-    label_map = TYPE_LABEL_MAPS.get(name) or {t: m for t in set(truth) if (m := allen_types(t))}
+    label_map = label_map_for(name, truth, spec["tissue"])
     types, confidences, _clusters, _r = annotate_cells(adata, spec["tissue"])
     keep = [i for i, (t, c) in enumerate(zip(truth, types)) if c is not None and t in label_map]
     return {
@@ -645,6 +784,7 @@ def end_to_end(
     report_dir: Path | None = None,
     null: str | None = None,
     keep_db_rows: bool = False,
+    image: bool = False,
 ) -> dict:
     """The full agent graph on one dataset (needs Postgres, MinIO, network).
     With `report_dir`, the run's report (Markdown, map, tables, HTML) is
@@ -652,7 +792,10 @@ def end_to_end(
     With `null` (one of `NULL_KINDS`), the data are first destroyed by
     `make_null`, to measure whether Critic stops a run with nothing in it.
     The run's rows in the shared database are deleted after the report is
-    saved (`delete_run_rows`) unless `keep_db_rows`."""
+    saved (`delete_run_rows`) unless `keep_db_rows`. With `image`, the
+    tissue image the spots are registered to goes in too, so Vision embeds a
+    patch per spot (`vision/spots.py`) and Analyst fuses it with expression;
+    reports go to `<dataset>__image`."""
     import uuid
 
     from nexus_agent.agents.common import latest_message_from
@@ -669,6 +812,14 @@ def end_to_end(
         adata = make_null(adata, null, seed)
     run_id = uuid.uuid4()
     expression_uri = put_anndata(f"benchmark/{run_id}/expression.h5ad", adata)
+    image_uri = None
+    if image:
+        from nexus_agent.data.object_store import put_array
+
+        pixels = spot_image(adata, Path(data_dir).resolve().parents[1])
+        if pixels is None:
+            raise ValueError(f"{name} has no tissue image registered to its spots")
+        image_uri = put_array(f"benchmark/{run_id}/image.npy", pixels)
     started = time.time()
     result = compile_with_memory().invoke(
         {
@@ -677,7 +828,7 @@ def end_to_end(
             "trace_id": uuid.uuid4(),
             "goal": AnalyticalGoal(
                 sample_id=f"benchmark-{name}",
-                modalities=["expression"],
+                modalities=["image", "expression"] if image else ["expression"],
                 run_spatial_analysis=True,
                 run_enrichment_analysis=True,
                 tissue=spec["tissue"],
@@ -686,7 +837,7 @@ def end_to_end(
             "verdict": None,
             "force_verdict": None,
             "stub_confidence_override": None,
-            "image_uri": None,
+            "image_uri": image_uri,
             "expression_uri": expression_uri,
         },
         config={"configurable": {"thread_id": str(run_id)}, "recursion_limit": 50},
@@ -696,7 +847,8 @@ def end_to_end(
     if report_dir is not None:
         from nexus_agent.report.export import save_report
 
-        report_path = str(save_report(result, Path(report_dir) / (name if null is None else f"{name}__{null}")))
+        folder = name + ("__image" if image else "") + (f"__{null}" if null else "") + (f"__seed{seed}" if seed else "")
+        report_path = str(save_report(result, Path(report_dir) / folder))
     db_rows_deleted = None if keep_db_rows else delete_run_rows(run_id)
     critic_verdicts = [
         (m.payload.get("verdict"), m.to_agent.value) for m in result["history"] if m.from_agent == AgentName.CRITIC
@@ -712,9 +864,22 @@ def end_to_end(
     verdict = result.get("verdict")
     annotation = (analyst.payload.get("annotation") or {}) if analyst else {}
     niches = analysis.get("niches", [])
+    vision = latest_message_from(result, AgentName.VISION)
+    analyst_claims = analyst.payload.get("claims", []) if analyst else []
+    agreement = [c["modality_agreement"] for c in analyst_claims if c.get("modality_agreement") is not None]
     return {
         "dataset": name,
+        "seed": seed,
         "null": null,
+        "image": image,
+        "vision": {
+            "confidence": round(vision.confidence, 3),
+            "n_records": len(vision.payload.get("cells", [])),
+            "resolution": vision.payload.get("resolution"),
+        } if vision else None,
+        "fusion": analyst.payload.get("fusion") if analyst else None,
+        "modality_agreement": round(float(np.mean(agreement)), 3) if agreement else None,
+        "label_ari": _label_ari(adata, spec, analyst_claims, spatial.payload.get("claims", []) if spatial else []),
         "platform": spec.get("platform"),
         "tissue": spec.get("tissue"),
         "n_cells": int(adata.n_obs),
@@ -761,6 +926,24 @@ def end_to_end(
     }
 
 
+def _label_ari(adata, spec: dict, analyst_claims: list[dict], spatial_claims: list[dict]) -> dict | None:
+    """ARI of the run's own per-cell groupings against the published labels
+    (annotated cells only): Analyst's spatial domains (the fused path's
+    output) and Spatial's niches."""
+    from sklearn.metrics import adjusted_rand_score
+
+    if not spec.get("label") or spec["label"] not in adata.obs:
+        return None
+    truth = dict(zip(adata.obs_names.astype(str), adata.obs[spec["label"]].astype(str)))
+    out = {}
+    for key, claims, field in (("analyst_domains", analyst_claims, "spatial_domain"), ("spatial_niches", spatial_claims, "niche_label")):
+        pairs = [(truth[c["cell_id"]], c[field]) for c in claims
+                 if c.get(field) is not None and str(c["cell_id"]) in truth
+                 and truth[c["cell_id"]].strip().lower() not in MISSING_LABELS]
+        out[key] = round(float(adjusted_rand_score(*zip(*pairs))), 3) if len(pairs) > 1 else None
+    return out
+
+
 def ad_n_obs(path: Path) -> int:
     import anndata as ad
 
@@ -785,5 +968,128 @@ def summarize_niches(runs: list[dict]) -> dict:
                     float(np.std([r["methods"][method][metric] for r in rows])),
                 )
                 for metric in ("k", "ari", "nmi", "ari_coarse", "coherence_gain", "seconds")
+            }
+    return out
+
+
+# ---------------------------------------------------------------------------
+# G. image + expression (spot-level Vision)
+# ---------------------------------------------------------------------------
+
+
+def spot_image(adata, repo_root: Path) -> np.ndarray | None:
+    """The tissue image a Visium-family dataset's spots are registered to:
+    the hires file recorded by the fetcher (`uns["image"]`), or the one
+    Squidpy keeps inside the .h5ad."""
+    record = adata.uns.get("image") or {}
+    if record.get("path") and (repo_root / record["path"]).suffix == ".png":
+        from skimage.io import imread
+
+        image = imread(repo_root / record["path"])
+    else:
+        image = next(
+            (lib["images"]["hires"] for lib in (adata.uns.get("spatial") or {}).values()
+             if isinstance(lib, dict) and "hires" in (lib.get("images") or {})),
+            None,
+        )
+        if image is None:
+            return None
+    image = np.asarray(image)
+    if image.dtype.kind == "f":
+        image = (image * 255).clip(0, 255).astype(np.uint8)
+    return image[..., :3] if image.ndim == 3 else image
+
+
+def registration_check(adata, image: np.ndarray, seed: int = 0) -> dict:
+    """Do the spots land on tissue? Mean tissue share of the spot patches,
+    beside the whole image's tissue coverage and the same spots shifted by a
+    random offset (a misregistration control). Registered spots sit on
+    tissue far more than either."""
+    from nexus_agent.vision.spots import spot_geometry, spot_tissue_fraction, tissue_mask
+
+    geometry = spot_geometry(adata, image.shape)
+    if geometry is None:
+        return {"registered": None}
+    mask = tissue_mask(image)
+    on_tissue = float(spot_tissue_fraction(mask, geometry).mean())
+    rng = np.random.default_rng(seed)
+    height, width = image.shape[:2]
+    shifted = []
+    for _ in range(5):
+        offset = rng.uniform(0.2, 0.8, size=2) * [width, height]
+        geometry_shifted = type(geometry)((geometry.centres_xy + offset) % [width, height], geometry.diameter_px,
+                                          geometry.scale, geometry.image_level)
+        shifted.append(float(spot_tissue_fraction(mask, geometry_shifted).mean()))
+    return {
+        "image_level": geometry.image_level,
+        "spot_diameter_px": round(geometry.diameter_px, 1),
+        "spot_tissue_fraction": round(on_tissue, 3),
+        "image_tissue_fraction": round(float(mask.mean()), 3),
+        "shifted_tissue_fraction": round(float(np.mean(shifted)), 3),
+        "registered": bool(on_tissue > max(float(np.mean(shifted)), float(mask.mean())) + 0.1),
+    }
+
+
+def spot_embeddings(name: str, adata, image: np.ndarray, cache_dir: Path) -> np.ndarray:
+    """OmiCLIP embedding of every spot's patch (the same function Vision
+    runs), cached per dataset and encoder version."""
+    from nexus_agent.vision.embedding import configured_embedder_version, get_embedder
+    from nexus_agent.vision.spots import spot_geometry, spot_patches
+
+    cache = cache_dir / name / f"spot_embeddings_{configured_embedder_version()}.npz"
+    if cache.exists():
+        stored = np.load(cache, allow_pickle=False)
+        if list(stored["obs_names"]) == list(adata.obs_names.astype(str)):
+            return stored["embeddings"]
+    embeddings = get_embedder().embed_patches(spot_patches(image, spot_geometry(adata, image.shape)))
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(cache, embeddings=embeddings, obs_names=np.asarray(adata.obs_names, dtype=str))
+    return embeddings
+
+
+def image_niches(name: str, data_dir: Path, repo_root: Path, *, max_cells: int, seed: int) -> dict:
+    """M: do image features help recover published regions? The Spatial
+    agent's clustering (BANKSY-style features, Louvain) and k-means at the
+    oracle k, on expression PCs, on OmiCLIP spot-patch embeddings (PCA to
+    the same dimension), and on both (each block z-scored, equal weight).
+    Feature-level, so the untrained fusion network plays no part."""
+    from sklearn.decomposition import PCA
+    from sklearn.metrics import adjusted_rand_score
+
+    from nexus_agent.analysis.spatial_domains import _kmeans, _pcs, augmented_features, cluster_domains
+    from nexus_agent.analyst.ingestion import normalize, spatial_knn_graph
+
+    spec = spec_for(name)
+    full = _load(name, data_dir, 0, seed)
+    image = spot_image(full, repo_root)
+    morphology_all = spot_embeddings(name, full, image, repo_root / "data" / "external")
+    keep = np.arange(full.n_obs)
+    if max_cells and full.n_obs > max_cells:
+        keep = np.sort(np.random.default_rng(seed).choice(full.n_obs, size=max_cells, replace=False))
+    adata = full[keep].copy()
+    morphology = morphology_all[keep][:, np.abs(morphology_all).sum(axis=0) > 0]  # drop the zero padding
+    normalize(adata)
+    spatial_knn_graph(adata)
+    adjacency = adata.obsp["spatial_connectivities"]
+    truth = adata.obs[spec["label"]].astype(str).to_numpy()
+    scored = np.array([t.strip().lower() not in MISSING_LABELS for t in truth])
+    truth = truth[scored]
+    expression = _pcs(adata)
+
+    def _z(x):
+        return (x - x.mean(axis=0)) / (x.std(axis=0) + 1e-9) / np.sqrt(x.shape[1])
+
+    morph = PCA(n_components=min(expression.shape[1], morphology.shape[1], len(morphology) - 1),
+                random_state=seed).fit_transform(morphology)
+    features = {"expression": expression, "morphology": morph, "expression+morphology": np.hstack([_z(expression), _z(morph)])}
+    k = len(set(truth))
+    out = {"dataset": name, "seed": seed, "n_labels": k, "n_scored": int(scored.sum()),
+           "registration": registration_check(full, image), "methods": {}}
+    for feature, x in features.items():
+        augmented = augmented_features(x, adjacency)
+        for method, labels in (("nexus", cluster_domains(augmented)), ("oracle_k", _kmeans(augmented, max(2, k)))):
+            out["methods"][f"{feature}|{method}"] = {
+                "k": int(len(set(labels.tolist()))),
+                "ari": float(adjusted_rand_score(truth, np.asarray(labels)[scored])),
             }
     return out

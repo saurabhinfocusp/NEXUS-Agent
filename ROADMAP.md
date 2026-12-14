@@ -898,22 +898,41 @@ refiner-not-LoRA fine-tune path) and the Art. VIII checklist below:
       govern (`agents/common.py::structure_withheld`), with a new
       expression-structure test for Analyst (`analysis/structure.py`).
       After: `examples_out/comparison_null.json`.
-- [ ] Cross-modal registration (Art. XII §1). Fusion requires Vision's
-      cell count to equal the expression row count, which real
-      Visium/HEST samples do not satisfy; `data/container.py::
-      check_registration` is not called by the pipeline.
+- [ ] Cross-modal registration (Art. XII §1) for segmented cells. Fusion
+      requires Vision's cell count to equal the expression row count; for
+      Visium-family data spot-level Vision (below) now meets it through
+      Space Ranger's registration, but CellPose cells are still never
+      matched to expression rows (Xenium H&E is unregistered), and
+      `data/container.py::check_registration` is not called by the pipeline.
 - [ ] Train a fusion base on real paired data with OmiCLIP morphology
       (the mechanism exists, see "Trust layer"; the fusion weights in use
       are still fixed-seed random).
 - [ ] Validate OmiCLIP on single-cell crops, and test `modality_agreement`
       as an error detector with `benchmark/governance.py` before letting it
       affect confidence.
-- [ ] Spot-level Vision for Visium-style data (embed the image patch at
-      each spot instead of segmenting cells) -- the practical route past
-      the registration blocker above, and what pretraining on HEST needs.
+- [x] Spot-level Vision for Visium-style data (`vision/spots.py`). When
+      the expression file carries Space Ranger's scale factors
+      (`uns["spatial"][lib]["scalefactors"]`), Vision embeds the patch under
+      each spot instead of segmenting cells, keyed by the spot's barcode, and
+      Analyst fuses by barcode; per-spot confidence is the patch's tissue
+      share. The registration is the platform's, not re-measured (the
+      benchmark's `registration_check` compares spot tissue share with the
+      image's and with shifted spots: 26 of 27 Visium sets pass). Vision's
+      storage scope now includes the expression input, for the spot
+      positions. **Found on the way:** the fused path skipped the
+      expression-structure null test, so an image run on permuted data would
+      not have been withheld; it now runs on both paths. `fetch_platform_
+      datasets.py` keeps the scale factors (it used to drop all of `uns`).
+      Benchmark: `run_comparison.py --image` (D with the image) and
+      experiment M (`comparison.py::image_niches`: niches from expression,
+      OmiCLIP morphology, or both).
 - [ ] No cell typing on the fused (image + expression) path until a
       reviewer correction has been fine-tuned and promoted; expression-only
       runs now get marker-based, provisional types.
+- [ ] QC's fixed 20% mitochondrial cutoff (`agents/qc.py::QC_MAX_MT_PCT`)
+      rejects mitochondria-rich tissue: the CELLxGENE Visium muscle section
+      (median 36% mitochondrial reads) fails QC and the infarcted heart is
+      flagged. Needs a tissue-aware or data-driven threshold.
 - [ ] Run the governance benchmark on a labelled dataset and calibrate the
       confidences against it. Critic's cross-claim checks
       (`analysis/plausibility.py`) are advisory and rule-based.

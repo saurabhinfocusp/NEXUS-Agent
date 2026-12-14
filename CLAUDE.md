@@ -48,7 +48,9 @@ uvicorn nexus_agent.review.api:app --reload
 python scripts/run_benchmark.py --output examples_out/benchmark.json
 
 # Download more public datasets (Allen MERFISH, Xenium, Visium, Targeted
-# Visium, CosMx; no account needed) into data/anndata/, then compare the system
+# Visium, CosMx, and 22 Slide-seqV2/MERFISH/Visium sets from CELLxGENE
+# Discover, 14 of them labelled; no account needed) into data/anndata/, then
+# compare the system
 # against baselines on all of them (A-C need no infra; --end-to-end needs
 # docker compose and takes ~5 min per dataset)
 python scripts/fetch_platform_datasets.py
@@ -58,6 +60,12 @@ python scripts/run_comparison.py --platforms --end-to-end --output examples_out/
 # deletes that run's rows from the shared Postgres -- message_log,
 # xai_evidence, escalation_queue, ... (comparison.py::BENCHMARK_RUN_TABLES;
 # never governance_audit) -- unless --keep-db-rows)
+# Image + expression on Visium-family sets (spot-level Vision; OmiCLIP on
+# NEXUS_DEVICE): --image adds the registered tissue image to D, experiment M
+# compares niches from expression, morphology and both. D runs seed 0 only
+# unless --e2e-seeds is given; the graph is deterministic, so extra seeds
+# change a run only when the dataset is subsampled (> --max-cells)
+NEXUS_DEVICE=cuda python scripts/run_comparison.py visium_hne_adata --experiments DM --end-to-end --image
 
 # Reference-based cell typing (label transfer, deconvolution) against
 # published labels and pseudo-spots; --scvi adds scANVI and Stereoscope
@@ -382,6 +390,19 @@ structureless synthetic data now scores low and is vetoed, then escalated
 at the veto cap. A real-path test that expects `pass` needs structured
 data (see `tests/test_graph_smoke.py::_spatially_structured_adata`) --
 don't "fix" such a failure by loosening the confidence.
+
+### Spot-level Vision
+
+For Visium-family data Vision does not segment: when the expression file
+has Space Ranger scale factors (`uns["spatial"][lib]["scalefactors"]`,
+kept by `scripts/fetch_platform_datasets.py`) and the spots are at least
+`MIN_SPOT_DIAMETER_PX` across in the supplied image, `vision/spots.py`
+places each spot in the image (the largest of full-res/hires/lowres scale
+that fits), and Vision embeds one patch per spot with `cell_id` = the spot's
+obs name and `payload["resolution"]["mode"] == "spots"`. Analyst aligns on
+those ids, not row order. Otherwise CellPose runs as before, and fusion
+still needs a 1:1 cell count. Vision therefore reads the expression input
+(its register entry allows it).
 
 ### Morphology encoder: OmiCLIP by default
 

@@ -100,10 +100,11 @@ REGISTRY: dict[AgentName, AgentIdentity] = {
             inputs={"image", "expression"}, write_prefixes=("qc/{run_id}/",),
         ),
         _identity(
-            A.VISION, "Segments and embeds cells from the histology image",
+            A.VISION, "Segments and embeds cells (or registered Visium spots) from the histology image",
             send_to={A.ANALYST, A.CRITIC}, write={"history"},
-            reads=("uploaded image",), writes=("masks", "embeddings"),
-            inputs={"image"},
+            # The expression file only for its spot positions and scale factors.
+            reads=("uploaded image", "uploaded expression"), writes=("masks", "embeddings"),
+            inputs={"image", "expression"},
         ),
         _identity(
             A.ANALYST, "Types cells and fuses image with expression; claim producer",
