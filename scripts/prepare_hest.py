@@ -104,6 +104,12 @@ EXCLUDED_IDS = {
     "TENX83": "CytAssist mouse brain preservation series; relatives of cytassist_*_mouse_brain",
     "TENX84": "CytAssist mouse brain preservation series; relatives of cytassist_*_mouse_brain",
 }
+# Studies held at the default cap whatever --max-per-study says: many
+# near-identical sections of a tissue the training set already has plenty of.
+ALWAYS_CAPPED = {
+    "Spatiotemporal dynamics of molecular pathology in amyotrophic lateral": "ALS spinal cord time course (302 sections)",
+    "Molecular Atlas of the Adult Mouse Brain": "mouse brain atlas; brain is already the largest organ",
+}
 # Kept, but related to a benchmark cohort; reported in the manifest.
 FLAGGED_STUDIES = {
     "Tertiary lymphoid structures generate and propagate anti-tumor antibody-producing plasma cells in renal cell cancer":
@@ -111,8 +117,10 @@ FLAGGED_STUDIES = {
 }
 
 
-def select_samples(meta: pd.DataFrame) -> pd.DataFrame:
-    """Every sample with `use` (bool) and `reason`; deterministic."""
+def select_samples(meta: pd.DataFrame, max_per_study: int = MAX_PER_STUDY) -> pd.DataFrame:
+    """Every sample with `use` (bool) and `reason`; deterministic. Studies in
+    `ALWAYS_CAPPED` keep `MAX_PER_STUDY` even when `max_per_study` is
+    larger."""
     out = meta.copy()
     out["use"] = True
     out["reason"] = ""
@@ -130,12 +138,14 @@ def select_samples(meta: pd.DataFrame) -> pd.DataFrame:
         drop(out["id"] == sample_id, "benchmark overlap: " + reason)
     for title, note in FLAGGED_STUDIES.items():
         out.loc[out["dataset_title"].fillna("").str.contains(title, regex=False), "flag"] = note
-    # Cap per study: keep the first MAX_PER_STUDY by id within each title.
+    # Cap per study: keep the first samples by id within each title.
     kept = out[out["use"]].sort_values("id")
-    rank = kept.groupby(kept["dataset_title"].fillna("")).cumcount()
-    over = kept.index[rank >= MAX_PER_STUDY]
+    titles = kept["dataset_title"].fillna("")
+    rank = kept.groupby(titles).cumcount()
+    cap = titles.map(lambda t: MAX_PER_STUDY if any(k in t for k in ALWAYS_CAPPED) else max_per_study)
+    over = kept.index[rank >= cap]
     out.loc[over, "use"] = False
-    out.loc[over, "reason"] = f"study cap: at most {MAX_PER_STUDY} samples per study"
+    out.loc[over, "reason"] = [f"study cap: at most {c} samples per study" for c in cap[rank >= cap]]
     return out
 
 
@@ -272,6 +282,8 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=None, help="process at most this many samples")
     parser.add_argument("--download-workers", type=int, default=8, help="samples downloaded in parallel")
     parser.add_argument("--batch-size", type=int, default=256, help="OmiCLIP inference batch size")
+    parser.add_argument("--max-per-study", type=int, default=MAX_PER_STUDY,
+                        help=f"samples per study (studies in ALWAYS_CAPPED stay at {MAX_PER_STUDY})")
     parser.add_argument("--list-only", action="store_true", help="write the manifest and stop")
     args = parser.parse_args()
 
@@ -279,7 +291,7 @@ def main() -> None:
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     meta_path = Path(hf_hub_download(REPO_ID, METADATA_FILE, repo_type="dataset", local_dir=str(args.out_dir / "_meta")))
-    selection = select_samples(pd.read_csv(meta_path))
+    selection = select_samples(pd.read_csv(meta_path), args.max_per_study)
     selection.to_csv(args.out_dir / "manifest.csv", index=False)
     chosen = selection[selection["use"]]
     print(f"{len(selection)} samples in {METADATA_FILE}; {len(chosen)} selected "

@@ -244,6 +244,9 @@ special-casing an agent, or the benchmark stops measuring what runs.
 - Spatial domains are Louvain communities of BANKSY-style features, not a
   chosen-k KMeans (silhouette picked 2 domains on MERFISH); `_choose_k`
   survives only as a benchmark baseline.
+  Analyst's fused domains (`analyst/domains.py`) use the same clustering
+  over the fused embeddings and the spatial graph; KMeans remains only
+  without a graph or below 3 x `N_NEIGHBORS` cells.
 - With `AnalyticalGoal.reference_uri`, Analyst types cells from a labelled
   reference (`analysis/reference.py`) instead of markers: label transfer
   when a row is a cell, Poisson-mixture deconvolution when it is a spot

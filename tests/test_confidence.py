@@ -168,3 +168,45 @@ def test_cell_confidence_is_the_mean_probability_inside_each_mask():
     confidences = cell_confidences(label_mask, probability)
 
     assert confidences == {"cell-1": pytest.approx(0.9), "cell-2": pytest.approx(0.6 * 8 / 9)}
+
+
+# --- Analyst: spatial domains with the spatial graph (Louvain) ----------------
+
+
+def _two_regions(separation: float, n_per_region: int = 60, dim: int = 8):
+    """Two side-by-side tissue regions, each with its own fused signature,
+    and their spatial k-NN graph."""
+    from sklearn.neighbors import kneighbors_graph
+
+    rng = np.random.default_rng(0)
+    coords = rng.random((2 * n_per_region, 2)) * [10.0, 10.0]
+    coords[n_per_region:, 0] += 10.0
+    fused = rng.normal(0.0, 1.0, size=(2 * n_per_region, dim))
+    fused[n_per_region:, 0] += separation
+    adjacency = kneighbors_graph(coords, n_neighbors=6, include_self=False)
+    return fused, adjacency.maximum(adjacency.T)
+
+
+def test_with_the_spatial_graph_domains_come_from_louvain_and_recover_the_regions():
+    fused, adjacency = _two_regions(separation=8.0)
+
+    labels, confidences, reasoning = assign_domains(fused, adjacency)
+
+    assert len(set(labels[:60])) == 1 and len(set(labels[60:])) == 1 and labels[0] != labels[-1]
+    assert confidences.mean() > 0.7
+    assert "Louvain" in reasoning[0] and "silhouette" in reasoning[0]
+
+
+def test_with_the_spatial_graph_confidence_drops_when_regions_overlap_and_is_deterministic():
+    fused, adjacency = _two_regions(separation=8.0)
+    weak, weak_adjacency = _two_regions(separation=1.0)
+
+    _, separated, _ = assign_domains(fused, adjacency)
+    weak_labels, overlapping, _ = assign_domains(weak, weak_adjacency)
+
+    assert overlapping.mean() < separated.mean() - 0.1
+    assert ((overlapping >= 0.0) & (overlapping <= 1.0)).all()
+    again = assign_domains(weak, weak_adjacency)
+    assert again[0] == weak_labels
+    np.testing.assert_array_equal(again[1], overlapping)
+

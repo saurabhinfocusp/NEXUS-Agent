@@ -407,7 +407,7 @@ def _ingest_and_fuse(state: RunState, expression_uri: str, vision_ran: bool):
     ]
 
     fused_matrix = np.array([r.fused_embedding for r in fused_records], dtype=np.float64)
-    domains, domain_confidence, domain_reasoning = assign_domains(fused_matrix)
+    domains, domain_confidence, domain_reasoning = assign_domains(fused_matrix, adata.obsp["spatial_connectivities"])
     reasoning.extend(domain_reasoning)
 
     checkpoint_bytes = latest_promoted_checkpoint_bytes(_settings.postgres_dsn)

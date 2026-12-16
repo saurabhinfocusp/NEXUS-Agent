@@ -180,7 +180,21 @@ def test_fused_claims_carry_a_spatial_domain_and_a_measured_confidence(monkeypat
     assert len(set(per_claim)) > 1  # measured per cell, not one constant
     assert confidence == pytest.approx(np.mean(per_claim))
     assert any("silhouette" in line for line in reasoning)
+    # 20 cells: too few for Louvain's neighbour graph, and the reasoning says so.
+    assert any("too few for Louvain" in line for line in reasoning)
     assert any("untrained fixed-seed weights" in line for line in reasoning)
+
+
+def test_fused_domains_use_louvain_over_the_spatial_graph_on_a_real_sized_sample(monkeypatch):
+    state, adata, population = _two_population_inputs(n_per_region=40)
+    monkeypatch.setattr("nexus_agent.data.object_store.get_anndata", lambda uri: adata)
+    monkeypatch.setattr("nexus_agent.learning.celltyping.latest_promoted_checkpoint_bytes", lambda dsn: None)
+
+    claims, _confidence, reasoning, _provenance, _fusion = _ingest_and_fuse(state, "s3://fake/expr.h5ad", vision_ran=True)
+
+    assert any("Louvain over the fused representation" in line for line in reasoning)
+    domains = [c.spatial_domain for c in claims]
+    assert len(set(domains[:40])) == 1 and len(set(domains[40:])) == 1 and domains[0] != domains[-1]
 
 
 def test_provenance_records_the_fusion_base_each_embedding_came_from(monkeypatch):

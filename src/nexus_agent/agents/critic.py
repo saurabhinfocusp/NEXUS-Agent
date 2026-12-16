@@ -95,7 +95,11 @@ def _shap_inputs(adata, projector, vision_cells: list[dict]):
                 out = np.concatenate([out, np.zeros((out.shape[0], 50 - out.shape[1]))], axis=1)
             return out
 
-    return expression_matrix, transform, index_by_cell
+    # A section-centred base (`GraphFusionTransformer.centre_per_section`)
+    # needs the whole section's mean input, since SHAP runs it per cell.
+    morphology = np.asarray([c["embedding_vector"] for c in vision_cells], dtype=np.float64)
+    section_mean = np.concatenate([morphology.mean(axis=0), transform(expression_matrix).mean(axis=0)])
+    return expression_matrix, transform, index_by_cell, section_mean
 
 
 def _cell_patch(image: np.ndarray, cell: dict) -> np.ndarray:
@@ -361,7 +365,7 @@ def _generate_evidence_bundles(state: RunState, withheld: dict[str, str] | None 
 
                 if shap_inputs is None:
                     shap_inputs = _shap_inputs(adata, projector, vision_cells)
-                expression_matrix, _pca_transform, index_by_cell = shap_inputs
+                expression_matrix, _pca_transform, index_by_cell, section_mean = shap_inputs
                 target_expression = expression_matrix[index_by_cell[raw_id]]
 
                 shap_top_genes = shap_gene_importance(
@@ -372,6 +376,7 @@ def _generate_evidence_bundles(state: RunState, withheld: dict[str, str] | None 
                     target_expression,
                     list(adata.var_names),
                     _pca_transform,
+                    section_mean=section_mean if getattr(fusion_model, "centre_per_section", False) else None,
                 )
                 artifacts_present.append("shap")
             except Exception:
