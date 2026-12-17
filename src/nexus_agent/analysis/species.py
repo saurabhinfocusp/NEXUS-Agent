@@ -25,7 +25,6 @@ Species = Literal["human", "mouse", "unknown"]
 SPECIES_CALL_FRACTION = 0.7
 
 NCBI_TAXON = {"human": 9606, "mouse": 10090}
-GPROFILER_ORGANISM = {"human": "hsapiens", "mouse": "mmusculus"}
 
 
 def detect_species(var_names: Iterable[str]) -> Species:

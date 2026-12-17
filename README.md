@@ -28,7 +28,7 @@ first as a raw-data quality gate (Scanpy/scikit-image metrics), ahead of
 Vision/Analyst, and escalates straight to human review on failure rather
 than passing a claim through Critic. Spatial Transcriptomics and Biology
 are optional specialists that run after Analyst — spatial-neighborhood
-biology via Squidpy, and gene-set/pathway enrichment via gseapy/g:Profiler/
+biology via Squidpy, and gene-set/pathway enrichment via gseapy (Enrichr) and
 STRING — and, like Vision/Analyst, their claims are always reviewed by
 Critic before reaching the report. Critic generates that evidence for real
 (Grad-CAM++, SHAP, a pgvector-backed RAG literature layer) and persists it
@@ -127,7 +127,7 @@ python scripts/run_example.py dsb2018 --image-index 0
 # --spatial adds niches (spatial domains), their markers, stability,
 # neighbours, ligand-receptor signalling, Moran's I and a map;
 # --enrichment adds per-niche pathway enrichment (Enrichr libraries,
-# g:Profiler, STRING: needs network). ~3-4 min.
+# STRING: needs network). ~3-4 min.
 python scripts/run_example.py squidpy merfish --spatial --enrichment
 
 # --tissue picks the candidate cell types for annotation and turns on the
@@ -145,13 +145,17 @@ python scripts/run_example.py h5ad hest_data/st/TENX95.h5ad --spatial
 Expression data is randomly subsampled to `--max-cells` (default 2000;
 `0` keeps everything) to keep CPU run time to minutes.
 
-**Why real datasets run expression-only.** Analyst fuses an image with
-expression only when Vision's segmented cells *are* the expression rows,
-1:1. A public dataset's histology image and its spots never are: a Visium
-slide has thousands of nuclei against a few thousand 55 µm spots, and this
-pipeline does not register the two (Art. XII §1). So real image+expression
-pairs, the webapp included, stop with a cell-count/alignment error. Image-only runs
-(DSB2018) and expression-only runs (Squidpy, HEST `.h5ad`) both work.
+**Expression-only is the recommended path.** Analyst fuses an image with
+expression in two cases: Vision's segmented cells *are* the expression
+rows, 1:1, or a Visium-family `.h5ad` keeps Space Ranger's scale factors,
+so Vision embeds the image patch under each spot (`vision/spots.py`).
+Other image+expression pairs stop with a cell-count/alignment error: a
+slide has thousands of nuclei against a few thousand spots, and this
+pipeline does not register the two (Art. XII §1). Fused claims are
+experimental and always provisional: the default fusion network is
+untrained, and no pretrained base has been validated for deployment.
+Image-only runs (DSB2018) and expression-only runs (Squidpy, HEST
+`.h5ad`) both work.
 
 **What an expression-only report contains.** Expression-only runs no
 longer stop at per-cell placeholders:
@@ -238,9 +242,8 @@ progress, don't edit `.py` files under `--reload`: the reloader waits for
 the run to finish before restarting, and the server answers nothing
 (including that run's own status polling) until it does.
 
-Only the expression data is required. Without an image the run is
-expression-only (no Vision, no fusion), which is what public datasets
-need. An image is used only when its segmented cells match the expression
+Only the expression data is required, and expression-only (no Vision,
+no fusion) is the recommended run. An image is used only when its segmented cells match the expression
 rows 1:1 (see [Example datasets](#example-datasets) for why); public paired
 data such as a HEST-1k sample doesn't, so run those with
 `scripts/run_example.py` instead.
@@ -311,13 +314,12 @@ uvicorn nexus_agent.review.api:app --reload
 - `GET /metrics` — Prometheus exposition of veto rate, correction-rate
   trend, latency, and confidence distribution per agent (Art. XII §8).
 
-Citations won't surface in a report until the starter literature corpus is
-ingested once against a fresh database:
+Reports carry no citations until a literature corpus is built (the report
+says so). This samples NLM's PubMed baseline (about 20 minutes and 5 GB of
+downloads, deleted as they are read), embeds ~33,000 abstracts and loads them:
 
-```python
-from nexus_agent.xai.literature_rag import HashingLiteratureEmbedder, ingest_corpus
-from nexus_agent.shared.config import settings
-ingest_corpus(settings.postgres_dsn, HashingLiteratureEmbedder())
+```bash
+python scripts/build_literature_corpus.py --device cuda
 ```
 
 ## Running a task
@@ -462,8 +464,8 @@ data) proves the validation harness, though full Art. VIII multi-platform
 coverage remains open.
 
 Phase 4: real Grad-CAM++, SHAP, and a pgvector-backed RAG literature layer
-(against a small hand-authored starter corpus — not yet a real literature
-database) generate Art. VI evidence for every claim, stored independently
+(PubMed abstracts, built locally; a citation needs one sentence naming the
+call and a gene it rests on) generate Art. VI evidence for every claim, stored independently
 of a confidence-weighted rendered report; explainability coverage measured
 100% on a real end-to-end run. The ViT/attention-rollout path is wired but
 not functional against the real DINOv2 checkpoint (disclosed in

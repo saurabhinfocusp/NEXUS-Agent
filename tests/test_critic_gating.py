@@ -10,6 +10,7 @@ import uuid
 
 import anndata as ad
 import numpy as np
+import pytest
 
 from nexus_agent.agents.common import structure_withheld
 from nexus_agent.agents.critic import VETO_CONFIDENCE_THRESHOLD, critic_node
@@ -20,6 +21,13 @@ from nexus_agent.shared.schemas import AgentName, AnalyticalGoal, MessageEnvelop
 
 def _ids():
     return uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+
+
+@pytest.fixture
+def _no_evidence(monkeypatch):
+    """Evidence needs Postgres and an object store; the gate needs neither."""
+    monkeypatch.setattr("nexus_agent.agents.critic._generate_evidence_bundles", lambda *a, **k: None)
+    monkeypatch.setattr("nexus_agent.agents.critic._plausibility_review", lambda state: None)
 
 
 def _message(ids, agent, confidence, payload=None, to=AgentName.CRITIC):
@@ -129,3 +137,83 @@ def test_expression_structure_separates_populations_from_permuted_noise():
 
 def test_expression_structure_does_not_judge_tiny_samples():
     assert expression_structure(ad.AnnData(np.ones((10, 3))))["structured"] is None
+
+
+def _analyst(ids, confidence, cell_type="T cell", to=AgentName.CRITIC):
+    return _message(ids, AgentName.ANALYST, confidence, to=to,
+                    payload={"claims": [{"cell_id": "c1", "cell_type": cell_type, "confidence": confidence}]})
+
+
+def _real_state(messages, ids):
+    """Real-path state: these gates only apply when there is data to claim from."""
+    goal = AnalyticalGoal(sample_id="s", modalities=["expression"])
+    return _state(messages, ids) | {"goal": goal, "expression_uri": "s3://b/x.h5ad", "image_uri": None}
+
+
+def test_a_producer_that_claims_nothing_is_not_gated(_no_evidence):
+    ids = _ids()
+    biology = _message(ids, AgentName.BIOLOGY, 0.3, payload={"claims": []})
+    out = critic_node(_real_state([_analyst(ids, 0.7, to=AgentName.BIOLOGY), biology], ids))
+    assert out["verdict"] == Verdict.PASS
+    assert out["history"][0].payload["gated_confidences"] == {"analyst": 0.7}
+
+
+def test_a_run_in_which_no_agent_claims_anything_escalates(_no_evidence):
+    """Unnamed cells carry a placeholder 0.5, which used to pass the gate."""
+    ids = _ids()
+    out = critic_node(_real_state([_analyst(ids, 0.5, cell_type=None)], ids))
+    assert out["verdict"] == Verdict.ESCALATE
+    assert "nothing to report" in " ".join(out["history"][0].payload["reasoning"])
+
+
+def test_a_retry_that_changes_nothing_escalates_and_one_that_moves_is_vetoed_again(_no_evidence):
+    ids = _ids()
+    first = _real_state([_analyst(ids, 0.3)], ids)
+    veto = critic_node(first)
+    assert veto["verdict"] == Verdict.VETO
+    history = [*first["history"], *veto["history"]]
+
+    same = critic_node(_real_state([*history, _analyst(ids, 0.3)], ids))
+    assert same["verdict"] == Verdict.ESCALATE
+    assert "same confidence" in " ".join(same["history"][0].payload["reasoning"])
+    assert critic_node(_real_state([*history, _analyst(ids, 0.35)], ids))["verdict"] == Verdict.VETO
+
+
+def _depth_gradient(n=900, g=120, seed=0):
+    """One population whose sequencing depth falls across the tissue."""
+    rng = np.random.default_rng(seed)
+    xy = rng.random((n, 2)) * 100
+    depth = 40 + 800 * (xy[:, 0] / 100) ** 2
+    profile = rng.gamma(0.5, 1.0, size=g)
+    adata = ad.AnnData(rng.poisson(depth[:, None] * profile / profile.sum()).astype(np.float32))
+    adata.obsm["spatial"] = xy
+    return adata
+
+
+def test_depth_alone_is_not_expression_structure():
+    assert expression_structure(_depth_gradient())["structured"] is False
+
+
+def test_a_depth_gradient_is_not_a_spatial_domain():
+    """Cells of similar depth cluster together after normalization, so depth
+    that varies across tissue beat the plain shuffled-coordinate control."""
+    from nexus_agent.analysis.spatial_domains import detect_domains
+    from nexus_agent.analyst.ingestion import normalize, spatial_knn_graph
+
+    adata = _depth_gradient()
+    normalize(adata)
+    spatial_knn_graph(adata)
+    result = detect_domains(adata)
+    assert result.spatially_structured is not True
+
+
+def test_depth_only_null_keeps_depth_and_position_and_drops_labels():
+    from nexus_agent.benchmark.comparison import make_null
+
+    adata = _depth_gradient()
+    adata.obs["cell_type"] = "x"
+    null = make_null(adata, "depth_only", seed=1)
+    before, after = adata.X.sum(axis=1), np.asarray(null.X.sum(axis=1)).ravel()
+    assert np.corrcoef(before, after)[0, 1] > 0.95
+    assert np.array_equal(null.obsm["spatial"], adata.obsm["spatial"])
+    assert "cell_type" not in null.obs

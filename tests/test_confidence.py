@@ -210,3 +210,56 @@ def test_with_the_spatial_graph_confidence_drops_when_regions_overlap_and_is_det
     assert again[0] == weak_labels
     np.testing.assert_array_equal(again[1], overlapping)
 
+
+
+# --- Spatial: calibrated niche confidence --------------------------------------
+
+
+def test_margin_is_high_at_a_domain_centre_and_near_zero_between_domains():
+    from nexus_agent.analysis.spatial_domains import cell_margins
+
+    features = np.array([[0.0, 0.0], [0.1, 0.0], [-0.1, 0.0], [10.0, 0.0], [10.1, 0.0], [5.0, 0.0]])
+    labels = np.array([0, 0, 0, 1, 1, 1])
+
+    margins = cell_margins(features, labels)
+
+    assert margins[0] > 0.9
+    # the cell at 5.0 is nearly equidistant from both centroids
+    assert abs(margins[5]) < 0.2
+    assert margins.min() == margins[5]
+
+
+def test_calibrated_niche_confidence_is_applied_only_at_its_own_spatial_weight():
+    from nexus_agent.analysis import spatial_domains as sd
+
+    agreement = np.array([0.2, 0.8])
+    margins = np.array([0.0, 0.9])
+    labels = np.array([0, 0])
+    stale = sd.NicheCalibration(
+        spatial_weight=sd.SPATIAL_WEIGHT + 0.5, intercept=0.0, agreement=1.0, margin=1.0, stability=0.0,
+        mean_stability=0.7, source="test",
+    )
+
+    assert sd.niche_confidence(agreement, margins, labels, {0: 0.9}, stale) is agreement
+    assert sd.niche_confidence(agreement, margins, labels, {0: 0.9}, None) is agreement
+    deployed = sd.niche_confidence(agreement, margins, labels, {0: 0.9}, sd.NICHE_CALIBRATION)
+    assert deployed[1] > deployed[0]
+
+
+def test_the_deployed_niche_calibration_cannot_fall_into_critics_veto_band():
+    # Documented consequence: Spatial's gate is the structure test, not its
+    # confidence (analysis/spatial_domains.py::NICHE_CALIBRATION).
+    from nexus_agent.agents.critic import VETO_CONFIDENCE_THRESHOLD
+    from nexus_agent.analysis import spatial_domains as sd
+
+    worst = sd.niche_confidence(np.array([1 / 8]), np.array([-1.0]), np.array([0]), {0: 0.0}, sd.NICHE_CALIBRATION)
+
+    assert worst[0] > VETO_CONFIDENCE_THRESHOLD
+
+
+def test_zero_spatial_weight_clusters_on_expression_alone():
+    from nexus_agent.analysis.spatial_domains import augmented_features
+
+    pcs = np.arange(6.0).reshape(3, 2)
+
+    assert augmented_features(pcs, None, spatial_weight=0.0) is pcs

@@ -546,52 +546,115 @@ def reliability(confidence: list[float], correct: list[bool], bins: int = 10) ->
 # ---------------------------------------------------------------------------
 
 
-def enrichment_false_positives(
-    name: str, data_dir: Path, *, n_trials: int = 50, list_size: int = 30, seed: int = 0
-) -> dict:
-    """Share of random panel gene lists with >= 1 term at FDR < 0.05, per
-    background. Needs network once to fetch the KEGG library."""
-    import anndata as ad
+def matched_lists(lists: list[list[str]], genes: list[str], detection: np.ndarray, rng) -> list[list[str]]:
+    """Each list with every gene swapped for a random one detected about as
+    often (within 1% of the genes by detection rank, at least 15 either
+    side): what marker selection would return if function played no part."""
+    n = len(genes)
+    by_rank = np.lexsort((rng.random(n), detection))
+    rank = np.empty(n, dtype=int)
+    rank[by_rank] = np.arange(n)
+    index = {g: i for i, g in enumerate(genes)}
+    half = max(15, int(0.01 * n))
+    out = []
+    for names in lists:
+        taken: set[int] = set()
+        for g in names:
+            r = rank[index[g]]
+            near = [i for i in by_rank[max(0, r - half) : r + half + 1] if i not in taken]
+            if near:
+                taken.add(int(rng.choice(near)))
+        out.append([genes[i] for i in taken])
+    return out
 
+
+def enrichment_false_positives(
+    name: str, data_dir: Path, *, n_trials: int = 50, list_size: int = 30, max_cells: int = 2000, seed: int = 0
+) -> dict:
+    """Share of gene lists with no shared function that come back enriched
+    (>= 1 term at FDR < 0.05, species' KEGG library), per test and per way
+    of drawing the lists. Which way matters more than which test:
+
+    - `annotated`: evenly from the measured genes the library annotates. This
+      is the null of the plain test on that background, so it cannot fail,
+      and the all-measured-genes background must.
+    - `measured`: evenly from all measured genes; the reverse.
+    - `matched`: random genes detected as often as this sample's real niche
+      markers (`matched_lists`). Neither test's null, and the only design
+      that asks what happens to lists that look like the pipeline's.
+
+    Tests: `nexus` (annotated background, detection-weighted), `panel` (same
+    background, unweighted: the method before), `measured` and `genome`.
+    `run_level` is what a user sees: the share of whole runs (every niche,
+    every library, `enrich_groups`) with any term on matched lists."""
     from nexus_agent.analysis import enrichment
-    from nexus_agent.analysis.enrichment import ENRICHMENT_MAX_FDR, over_representation
+    from nexus_agent.analysis.enrichment import ENRICHMENT_MAX_FDR, enrich_groups, over_representation, selection_weights
+    from nexus_agent.analysis.markers import rank_markers
+    from nexus_agent.analysis.spatial_domains import _pcs, cluster_domains
     from nexus_agent.analysis.species import detect_species, symbol_key
 
-    var_names = [str(g) for g in ad.read_h5ad(data_dir / f"{name}.h5ad", backed="r").var_names]
-    species = detect_species(var_names)
+    adata = _prepared(name, data_dir, max_cells, seed)
+    genes = [str(g) for g in adata.var_names]
+    detection = np.asarray((adata.X > 0).mean(axis=0)).ravel()
+    species = detect_species(genes)
+    organism = "Mouse" if species == "mouse" else "Human"
     library = "KEGG_2019_Mouse" if species == "mouse" else "KEGG_2021_Human"
-    gene_sets = enrichment.fetch_library(library, "Mouse" if species == "mouse" else "Human")
-    genome = sorted({g for genes in gene_sets.values() for g in genes} | {symbol_key(g) for g in var_names})
-    # Only panel genes a library knows can ever hit; draw from those so the
-    # comparison isn't diluted by unannotated genes.
-    annotated = {g for genes in gene_sets.values() for g in genes}
-    pool = [g for g in var_names if symbol_key(g) in annotated]
-    rng = np.random.default_rng(seed)
-    size = min(list_size, max(2, len(pool) // 3))
+    gene_sets = enrichment.fetch_library(library, organism)
+    annotated = {g for members in gene_sets.values() for g in members}
+    genome = sorted(annotated | {symbol_key(g) for g in genes})
+    adata.obs["niche"] = [f"niche_{d}" for d in cluster_domains(_pcs(adata))]
+    markers = [[m["gene"] for m in ms] for ms in rank_markers(adata, "niche").values() if len(ms) >= 3]
 
-    hits = {"panel": 0, "genome": 0}
-    terms = {"panel": [], "genome": []}
-    for _ in range(n_trials):
-        query = list(rng.choice(pool, size=size, replace=False))
-        for background_name, background in (("panel", var_names), ("genome", genome)):
-            rows = [r for r in over_representation(query, background, gene_sets) if r["fdr"] < ENRICHMENT_MAX_FDR]
-            hits[background_name] += bool(rows)
-            terms[background_name].append(len(rows))
+    rng = np.random.default_rng(seed)
+    pools = {"annotated": [g for g in genes if symbol_key(g) in annotated], "measured": genes}
+    designs: dict[str, list[list[list[str]]]] = {}  # design -> runs -> lists
+    for design, pool in pools.items():
+        size = min(list_size, max(2, len(pool) // 3))
+        designs[design] = [[list(rng.choice(pool, size=size, replace=False))] for _ in range(n_trials)]
+    if markers:
+        designs["matched"] = [matched_lists(markers, genes, detection, rng) for _ in range(-(-n_trials // len(markers)))]
+
+    def any_term(query, background, **kwargs) -> bool:
+        return any(r["fdr"] < ENRICHMENT_MAX_FDR for r in over_representation(query, background, gene_sets, **kwargs))
+
+    rates: dict[str, dict[str, float]] = {}
+    for design, runs in designs.items():
+        hits = {"nexus": 0, "panel": 0, "measured": 0, "genome": 0}
+        total = 0
+        for lists in runs:
+            weights = selection_weights(lists, genes, detection)
+            for query in lists:
+                total += 1
+                hits["nexus"] += any_term(query, genes, weights=weights)
+                hits["panel"] += any_term(query, genes)
+                hits["measured"] += any_term(query, genes, annotated_universe=False)
+                hits["genome"] += any_term(query, genome)
+        rates[design] = {k: v / total for k, v in hits.items()}
+
+    libraries = {}
+    for other in enrichment.libraries_for(species):
+        libraries[other] = enrichment.fetch_library(other, organism)
+
+    def n_terms(lists) -> int:
+        rows = enrich_groups({f"niche_{i}": q for i, q in enumerate(lists)}, genes, libraries, detection)
+        return sum(r["fdr"] < ENRICHMENT_MAX_FDR for r in rows)
+
+    null_runs = [n_terms(lists) for lists in designs.get("matched", [])]
     return {
         "dataset": name,
-        "panel_genes": len(var_names),
-        "annotated_panel_genes": len(pool),
+        "panel_genes": len(genes),
+        "annotated_panel_genes": len(pools["annotated"]),
         "library": library,
-        "list_size": size,
         "n_trials": n_trials,
-        "false_positive_rate": {k: v / n_trials for k, v in hits.items()},
-        "mean_significant_terms": {k: float(np.mean(v)) for k, v in terms.items()},
+        "false_positive_rate": rates["annotated"],
+        "by_design": rates,
+        "run_level": {
+            "n_runs": len(null_runs),
+            "false_positive_rate": float(np.mean([t > 0 for t in null_runs])) if null_runs else None,
+            "mean_terms_null": float(np.mean(null_runs)) if null_runs else None,
+            "terms_real": n_terms(markers) if markers else None,
+        },
     }
-
-
-# ---------------------------------------------------------------------------
-# E. targeted panel vs whole transcriptome, same spots
-# ---------------------------------------------------------------------------
 
 
 def targeted_vs_parent(
@@ -714,7 +777,7 @@ def image_qc(name: str, data_dir: Path, repo_root: Path) -> dict:
 # ---------------------------------------------------------------------------
 
 
-NULL_KINDS = ("shuffle_coords", "permute_genes")
+NULL_KINDS = ("shuffle_coords", "permute_genes", "depth_only")
 
 # Tables a real-path run writes per-run rows to (dashboards, evidence,
 # review queue, provenance, data-catalog usage). A benchmark run is not real
@@ -744,13 +807,18 @@ def delete_run_rows(run_id) -> dict[str, int]:
     return deleted
 
 
-def make_null(adata, kind: str, seed: int = 0):
+def make_null(adata, kind: str, seed: int = 0, *, dispersion: float = 0.0):
     """A copy of `adata` with the signal the agents report on destroyed.
 
     `shuffle_coords` permutes cell positions (expression intact, so cell types
     survive but spatial structure does not); `permute_genes` permutes each
     gene's values across cells independently (marginals intact, co-expression
-    and hence cell types and niches gone)."""
+    and hence cell types and niches gone). `depth_only` keeps what those two
+    destroy: every cell is a Poisson draw from one pooled expression profile
+    at its own depth and position, so there is a single population and only
+    sequencing depth varies, as it does on real tissue. On input that is not
+    counts the depths are the row totals of what is stored. `dispersion` > 0
+    makes those draws negative binomial (variance mu + dispersion * mu^2)."""
     import numpy as np
     import scipy.sparse as sp
 
@@ -760,11 +828,20 @@ def make_null(adata, kind: str, seed: int = 0):
     out = adata.copy()
     if kind == "shuffle_coords":
         out.obsm["spatial"] = np.asarray(out.obsm["spatial"])[rng.permutation(out.n_obs)]
+    elif kind == "depth_only":
+        counts = out.X.toarray() if sp.issparse(out.X) else np.asarray(out.X)
+        counts = np.clip(np.asarray(counts, dtype=np.float64), 0, None)
+        profile = counts.sum(axis=0) / counts.sum()
+        mean = counts.sum(axis=1)[:, None] * profile[None, :]
+        if dispersion > 0:
+            mean *= rng.gamma(1.0 / dispersion, dispersion, size=mean.shape)
+        out.X = sp.csr_matrix(rng.poisson(mean).astype(np.float32))
     else:
         dense = out.X.toarray() if sp.issparse(out.X) else np.array(out.X, copy=True)
         for j in range(dense.shape[1]):
             dense[:, j] = dense[rng.permutation(dense.shape[0]), j]
         out.X = sp.csr_matrix(dense) if sp.issparse(adata.X) else dense
+    if kind != "shuffle_coords":
         out.layers = {}
         # Labels describe the real cells; under a null they would leak
         # structure. Section keys stay: they say which slide a cell is on.

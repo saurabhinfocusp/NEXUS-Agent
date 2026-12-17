@@ -26,7 +26,12 @@ import numpy as np
 import torch
 from pydantic import BaseModel, Field
 
-from nexus_agent.agents.common import build_envelope, resolve_stub_confidence
+from nexus_agent.agents.common import (
+    CLAIM_CONFIDENCE_FLOOR,
+    build_envelope,
+    is_retry_after_veto,
+    resolve_stub_confidence,
+)
 from nexus_agent.graph.state import RunState
 from nexus_agent.shared.schemas import AgentName, MessageEnvelope
 from nexus_agent.shared.versioning import stamp
@@ -137,6 +142,11 @@ class AnalystClaim(BaseModel):
     # the types making up >= 5% of the spot, largest first. `cell_type` is
     # then the spot's dominant type, not the identity of one cell.
     composition: dict[str, float] | None = None
+    # A call this cell's neighbours did not support well enough to report
+    # (below agents/common.py::CLAIM_CONFIDENCE_FLOOR), with its confidence.
+    # `cell_type` is then None: the cell is reported as unnamed.
+    withheld_call: str | None = None
+    withheld_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 def _stub_claim(*, provisional: bool) -> AnalystClaim:
@@ -277,20 +287,53 @@ def _annotate_expression_only(state: RunState, adata, expression_uri: str):
             logger.warning("reference-based annotation with %s failed", reference_uri, exc_info=True)
             reasoning.append(f"reference-based annotation failed ({exc}); fell back to canonical markers")
             base["reference_error"] = str(exc)
+    # Vetoed for unsupported calls: claim less, rather than the same again.
+    broad = is_retry_after_veto(state, AgentName.ANALYST)
+    if broad:
+        reasoning.append("retry after Critic's veto: cell types backed off to broad classes")
     try:
-        cell_types, confidences, clusters, annotation_reasoning = annotate_cells(adata, tissue)
+        cell_types, confidences, clusters, annotation_reasoning = annotate_cells(adata, tissue, broad=broad)
         reasoning.extend(annotation_reasoning)
     except Exception as exc:  # noqa: BLE001 -- annotation is an addition; its failure leaves the old placeholder
         logger.warning("expression-only annotation failed", exc_info=True)
         reasoning.append(f"marker-based annotation failed ({exc}); cells left untyped")
         cell_types, confidences, clusters = [None] * adata.n_obs, np.full(adata.n_obs, 0.5), []
 
-    claims = [
-        AnalystClaim(cell_id=str(name), cell_type=cell_type, confidence=float(conf), provisional=True)
-        for name, cell_type, conf in zip(adata.obs_names, cell_types, confidences)
-    ]
-    annotation = {**base, "method": "marker over-representation on expression clusters", "clusters": clusters}
-    return claims, float(np.mean(confidences)), reasoning, annotation
+    claims = []
+    for name, cell_type, conf in zip(adata.obs_names, cell_types, confidences):
+        if cell_type is not None and conf < CLAIM_CONFIDENCE_FLOOR:
+            claims.append(
+                AnalystClaim(cell_id=str(name), confidence=UNASSESSED_CONFIDENCE, provisional=True,
+                             withheld_call=cell_type, withheld_confidence=float(conf))
+            )
+        else:
+            claims.append(AnalystClaim(cell_id=str(name), cell_type=cell_type, confidence=float(conf), provisional=True))
+    called = np.array([t is not None for t in cell_types], dtype=bool)
+    n_withheld = sum(c.withheld_call is not None for c in claims)
+    # What Critic gates: the mean over every call made, withheld ones
+    # included. Unnamed cells are not calls; averaging in their placeholder
+    # 0.5 hid runs whose calls were mostly unsupported.
+    confidence = float(np.mean(np.asarray(confidences)[called])) if called.any() else UNASSESSED_CONFIDENCE
+    if called.any():
+        reasoning.append(
+            f"{n_withheld}/{int(called.sum())} call(s) below confidence {CLAIM_CONFIDENCE_FLOOR} withheld and reported "
+            f"as unnamed; mean confidence of all calls {confidence:.2f}"
+        )
+    by_cluster = {c["cluster"]: c for c in clusters}
+    for c in clusters:
+        c["n_reported"] = 0
+    if clusters:
+        for cluster, claim in zip(adata.obs["nexus_annotation_cluster"], claims):
+            by_cluster[cluster]["n_reported"] += claim.cell_type is not None
+    annotation = {
+        **base,
+        "method": "marker over-representation on expression clusters",
+        "type_level": "broad class" if broad else "cell type",
+        "n_calls": int(called.sum()),
+        "n_calls_withheld": int(n_withheld),
+        "clusters": clusters,
+    }
+    return claims, confidence, reasoning, annotation
 
 
 def _ingest_and_fuse(state: RunState, expression_uri: str, vision_ran: bool):
@@ -391,17 +434,21 @@ def _ingest_and_fuse(state: RunState, expression_uri: str, vision_ran: bool):
     )
     from nexus_agent.shared.config import settings as _settings
 
-    # Art. V §1 makes a claim final only once both modalities are *fused*.
-    # The fixed-seed base mixes them through random weights, which is not a
-    # fusion anyone has validated, so its claims stay provisional and the
-    # fused path is reported as experimental until a trained base is set.
-    provisional = not active.trained
+    # Art. V §1 makes a claim final only once both modalities are *fused*,
+    # and no fusion base has been validated as one. The fixed-seed base mixes
+    # them through random weights. Bases trained on HEST-1k beat the
+    # neighbour-average baseline on held-out reconstruction, but their
+    # spatial domains matched published labels no better than expression
+    # alone. So fused claims stay provisional whichever base is configured,
+    # and the fused path is reported as experimental.
+    provisional = True
     reasoning = [
         f"fused {len(fused_records)} cell(s) from Vision + expression data ({expression_uri})"
         + (
             " with an untrained fusion base: experimental, so every claim is provisional (Art. V §1)"
-            if provisional
-            else " (Art. V §1: not provisional)"
+            if not active.trained
+            else " with a trained fusion base that has not been shown to beat expression alone: "
+            "experimental, so every claim is provisional (Art. V §1)"
         ),
         *base_reasoning,
     ]

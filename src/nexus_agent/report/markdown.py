@@ -28,8 +28,14 @@ from nexus_agent.report.findings import (
     N_INTERACTIONS_SHOWN,
     N_MARKERS_SHOWN,
     N_PATHWAYS_SHOWN,
+    LITERATURE_ABOUT,
     _reportable,
     cell_type_summary,
+    cited_subjects,
+    literature_summary,
+    reported_cells,
+    spatial_control_verdict,
+    withheld_calls_note,
     reference_type_table,
 )
 
@@ -99,11 +105,7 @@ def _summary(ctx: dict) -> list[str]:
         )
 
     if spatial.get("niches"):
-        verdict = {
-            True: "spatially coherent beyond a shuffled-coordinate control",
-            False: "NOT more coherent than with shuffled coordinates -- treat as expression groups",
-            None: "spatial control not available",
-        }[spatial.get("spatially_structured")]
+        verdict = spatial_control_verdict(spatial.get("spatially_structured"))
         out.append(
             f"- **Spatial niches:** {spatial['n_niches']} niches, bootstrap stability ARI "
             f"{_num(spatial.get('stability_ari'))}, neighbour coherence {_num(spatial.get('coherence'))} vs "
@@ -159,6 +161,20 @@ def _flags_and_limits(plausibility: dict) -> list[str]:
     limits = plausibility.get("limitations", [])
     if limits:
         out += ["## Limitations of this run", ""] + [f"- {_md(x)}" for x in limits] + [""]
+    return out
+
+
+def _literature(literature: dict | None) -> list[str]:
+    if not literature:
+        return []
+    out = ["## Literature", "", _md(literature_summary(literature)), ""]
+    cited = cited_subjects(literature)
+    if cited:
+        out += [LITERATURE_ABOUT, ""]
+        for s in cited:
+            first = s["citations"][0]
+            out.append(f"- **{_md(s['name'])}**: \"{_md(first['quote'])}\" ({_md(first['citation'])})")
+        out.append("")
     return out
 
 
@@ -249,17 +265,18 @@ def _cell_types(annotation: dict) -> list[str]:
     for c in clusters:
         by_type.setdefault(c["cell_type"], []).append(c)
     rows = []
-    for cell_type, cs in sorted(by_type.items(), key=lambda kv: -sum(c["n_cells"] for c in kv[1])):
+    for cell_type, cs in sorted(by_type.items(), key=lambda kv: -sum(reported_cells(c) for c in kv[1])):
         genes = sorted({g for c in cs for g in c.get("evidence_genes", [])})
         confidences = [c["confidence"] for c in cs if c.get("confidence") is not None]
         confidence = sum(confidences) / len(confidences) if confidences else None
         rows.append(
-            [_tiered(_md(cell_type), confidence), str(sum(c["n_cells"] for c in cs)), str(len(cs)),
+            [_tiered(_md(cell_type), confidence), str(sum(reported_cells(c) for c in cs)), str(len(cs)),
              _md(", ".join(genes[:10])), _pct(confidence)]
         )
     return [
         "## Cell types (expression-only, provisional)",
         "",
+        *([f"*{_md(note)}*", ""] if (note := withheld_calls_note(annotation)) else []),
         _table(["cell type", "cells", "clusters", "evidence genes", "confidence"], rows),
         "",
     ]
@@ -348,6 +365,7 @@ def render_report_markdown(
             out += ["## Pathways by cluster", "", _table(["cluster", "pathway", "FDR", "genes", "confidence"], rows), ""]
         out += _cell_types(ctx["annotation"])
         out += _spatially_variable_genes(ctx["spatial"])
+        out += _literature(ctx.get("literature"))
     if tables:
         out += ["## Tables", ""] + [f"- [{name}]({name})" for name in tables] + [""]
     out += _claim_evidence(report)

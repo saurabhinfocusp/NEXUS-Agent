@@ -64,6 +64,25 @@ def test_over_representation_uses_the_measured_annotated_genes_as_background():
     assert all(r["term"] != "Unrelated" for r in rows)  # zero overlap is never reported
 
 
+def test_all_measured_genes_universe_is_available_for_the_benchmark_only():
+    background = [f"G{i}" for i in range(50)]
+    gene_sets = {
+        "Mostly unmeasured": tuple(["G0", "G1", "G2"] + [f"X{i}" for i in range(100)]),
+        "Unrelated": tuple(f"G{i}" for i in range(30, 40)),
+    }
+    query = ["g0", "G1", "G2", "G3"]
+    default = over_representation(query, background, gene_sets)[0]
+    measured = over_representation(query, background, gene_sets, annotated_universe=False)[0]
+
+    # every measured gene counts, including the 37 no gene set annotates,
+    # and the unannotated query gene G3 stays in the query
+    assert default["background_size"] == 13
+    assert measured["background_size"] == 50
+    assert measured["query_size"] == 4
+    # a larger universe makes the same overlap look more surprising
+    assert measured["p_value"] < default["p_value"]
+
+
 def test_over_representation_is_calibrated_on_random_gene_lists():
     """Random lists carry no biology: <= 5% may come back significant,
     including when most measured genes are in no gene set at all (the case
@@ -100,6 +119,40 @@ def _two_section_adata(n_per_section: int = 30) -> AnnData:
     # Both sections share one coordinate frame, like Squidpy's MERFISH slices.
     adata.obsm["spatial"] = np.vstack([coords, coords + 1e-3])
     return adata
+
+
+def test_detection_weights_remove_enrichment_that_detection_explains():
+    """Markers are well-detected genes. A set of well-detected genes overlaps
+    any such list, whatever its function."""
+    from nexus_agent.analysis.enrichment import enrich_groups, over_representation
+
+    rng = np.random.default_rng(0)
+    genes = [f"G{i}" for i in range(1000)]
+    detection = np.linspace(0.001, 1.0, 1000)
+    sets = {"common genes": tuple(genes[800:900]), "rest": tuple(genes)}
+    groups = {f"n{i}": [genes[j] for j in rng.choice(np.arange(800, 1000), 40, replace=False)] for i in range(6)}
+    naive = [over_representation(q, genes, sets)[0]["fdr"] for q in groups.values()]
+    assert max(naive) < 0.05
+    rows = enrich_groups(groups, genes, {"lib": sets}, detection)
+    assert min(r["fdr"] for r in rows) > 0.05
+
+
+def test_fdr_is_taken_over_every_group_and_library():
+    from nexus_agent.analysis.enrichment import enrich_groups
+
+    genes = [f"G{i}" for i in range(200)]
+    sets = {"hit": tuple(genes[:10])} | {f"s{i}": tuple(genes[i : i + 10]) for i in range(20, 60)}
+    flat = np.full(200, 0.5)
+    one = enrich_groups({"a": genes[:6]}, genes, {"l1": sets}, flat)[0]
+    other = {f"t{i}": tuple(genes[i : i + 10]) for i in range(40)} | {"annotates": tuple(genes[:100])}
+    rows = enrich_groups({"a": genes[:6], "b": genes[60:66]}, genes, {"l1": sets, "l2": other}, flat)
+    many = next(r for r in rows if r["term"] == "hit" and r["group"] == "a")
+    assert one["p_value"] == many["p_value"] and one["detection_bias"] == pytest.approx(1.0)
+    assert {r["library"] for r in rows} == {"l1", "l2"} and {r["group"] for r in rows} == {"a", "b"}
+    # One correction: adjusted values rise with p across groups and libraries.
+    p, q = np.array([r["p_value"] for r in rows]), np.array([r["fdr"] for r in rows])
+    n_tested = 2 * (len(sets) + len(other))
+    assert np.allclose(q, benjamini_hochberg(np.concatenate([p, np.ones(n_tested - len(p))]))[: len(p)])
 
 
 def test_section_key_is_found_by_name_never_from_cluster_labels():
@@ -224,6 +277,17 @@ def test_kidney_has_its_own_epithelia_not_liver_or_skin_types():
     assert "Basal keratinocyte" not in expected_types("intestine")
 
 
+def test_broad_annotation_reports_classes_instead_of_types():
+    from nexus_agent.analysis.annotation import BROAD_CLASSES, _MARKERS_PATH, annotate_cells
+
+    assert all(f'"{t}"' in _MARKERS_PATH.read_text() for t in BROAD_CLASSES)
+    cell_types, confidences, clusters, reasoning = annotate_cells(_typed_adata(), "brain", broad=True)
+    assert set(cell_types[:30]) == {"Neuron"}
+    assert set(cell_types[30:60]) == {"Glial cell"}
+    assert {"Neuron", "Glial cell"} <= {c["cell_type"] for c in clusters}
+    assert any("broad cell classes" in line for line in reasoning)
+
+
 def test_annotate_cells_names_clusters_and_keeps_unnamed_ones_unassessed():
     from nexus_agent.analysis.annotation import UNASSESSED_CONFIDENCE, annotate_cells
 
@@ -310,13 +374,13 @@ def test_plausibility_flags_condition_terms_implausible_types_and_weak_niches():
     assert "niche_2: not a reportable finding" in messages
     assert "niche_0: not a reportable finding" not in messages
     assert "niche_3: marker-based identity 'Astrocyte'" in messages
-    assert "shuffled coordinates" in messages
+    assert "coordinates shuffled" in messages
     limits = " ".join(result["limitations"])
     for expected in ("No image", "Mouse sample", "Targeted panel of 161", "random 2000 of 70000"):
         assert expected in limits
 
 
-def test_untrained_fusion_is_reported_as_experimental_and_a_trained_one_is_not():
+def test_fusion_is_reported_as_experimental_whether_or_not_its_base_is_trained():
     from nexus_agent.analysis.plausibility import review
 
     def limits(trained):
@@ -329,8 +393,10 @@ def test_untrained_fusion_is_reported_as_experimental_and_a_trained_one_is_not()
         )
         return " ".join(result["limitations"])
 
-    assert "fusion is experimental" in limits(False)
-    assert "experimental" not in limits(True)
+    assert "fusion is experimental" in limits(False) and "untrained" in limits(False)
+    # a trained base has not been shown to beat expression alone either
+    assert "fusion is experimental" in limits(True) and "untrained" not in limits(True)
+    assert "Expression-only runs are the recommended path" in limits(True)
 
 
 # ---------------------------------------------------------------------------

@@ -107,6 +107,30 @@ _TYPING_METHOD_LABELS = {
 }
 
 
+def reported_cells(cluster: dict) -> int:
+    """Cells of an annotation cluster whose call is reported (calls below the
+    claim floor are withheld one by one); all of them when it has no call."""
+    if cluster["cell_type"] == "Unassigned":
+        return cluster["n_cells"]
+    return cluster.get("n_reported", cluster["n_cells"])
+
+
+def withheld_calls_note(annotation: dict) -> str:
+    n, total = annotation.get("n_calls_withheld") or 0, annotation.get("n_calls") or 0
+    note = f"{n} of {total} calls were too weakly supported to report and count as unassigned." if n else ""
+    if annotation.get("type_level") == "broad class":
+        note = ("Cell types could not be supported, so broad classes are reported. " + note).strip()
+    return note
+
+
+def spatial_control_verdict(structured: bool | None) -> str:
+    return {
+        True: "spatially coherent beyond shuffled-coordinate and depth-matched controls",
+        False: "NOT more coherent than shuffled coordinates or sequencing depth explain -- treat as expression groups",
+        None: "spatial control not available",
+    }[structured]
+
+
 def cell_type_summary(ctx: dict) -> tuple[str, list[tuple[str, float]], float]:
     """`(method label, [(type, share)] for named types, unassigned share)`
     for the executive summary: a deconvolved sample's mean proportions,
@@ -182,13 +206,9 @@ def _executive_summary(ctx: dict) -> str:
 
     if spatial.get("niches"):
         structured = spatial.get("spatially_structured")
-        verdict = {
-            True: "spatially coherent beyond a shuffled-coordinate control",
-            False: "NOT more coherent than with shuffled coordinates -- treat as expression groups",
-            None: "spatial control not available",
-        }[structured]
+        verdict = spatial_control_verdict(structured)
         lines.append(
-            f"<li><b>Spatial niches:</b> {spatial['n_niches']} niches (count chosen by silhouette), "
+            f"<li><b>Spatial niches:</b> {spatial['n_niches']} niches, "
             f"bootstrap stability ARI {_num(spatial.get('stability_ari'))}, neighbour coherence "
             f"{_num(spatial.get('coherence'))} vs {_num(spatial.get('shuffled_coherence'))} shuffled: {_e(verdict)}</li>"
         )
@@ -255,6 +275,51 @@ def _flags_and_limits(plausibility: dict) -> str:
         items = "".join(f"<li>{_e(x)}</li>" for x in limits)
         out += f'<section class="nx-limits"><h3>Limitations of this run</h3><ul>{items}</ul></section>'
     return out
+
+
+LITERATURE_ABOUT = (
+    "A passage is cited when one of its sentences names the call and one of the genes the call rests on. "
+    "That shows the two are discussed together, not that the passage confirms the call in this sample."
+)
+N_CITED_SUBJECTS_SHOWN = 25
+
+
+def literature_summary(literature: dict) -> str:
+    """One line on how far literature backs the run, including when it
+    couldn't be checked."""
+    if literature.get("note") and not literature["subjects"]:
+        return literature["note"]
+    cited = {"cell_type": [0, 0], "pathway": [0, 0]}
+    for s in literature["subjects"]:
+        cited[s["kind"]][0] += bool(s["citations"])
+        cited[s["kind"]][1] += 1
+    parts = [
+        f"{n} of {total} {label} calls" for (n, total), label in zip(cited.values(), ("cell-type", "pathway")) if total
+    ]
+    found = " and ".join(parts) + " have a supporting passage" if parts else "No call could be looked up"
+    note = f" {literature['note']}" if literature.get("note") else ""
+    return f"{found} in a corpus of {literature['n_passages']:,} passages.{note}"
+
+
+def cited_subjects(literature: dict) -> list[dict]:
+    """Subjects with a citation, cell types first, each once."""
+    best: dict[tuple[str, str], dict] = {}
+    for s in literature["subjects"]:
+        if s["citations"]:
+            best.setdefault((s["kind"], s["name"]), s)
+    return sorted(best.values(), key=lambda s: (s["kind"], -s["citations"][0]["similarity"]))[:N_CITED_SUBJECTS_SHOWN]
+
+
+def _literature(literature: dict | None) -> str:
+    if not literature:
+        return ""
+    items = "".join(
+        f"<li><b>{_e(s['name'])}</b>: <q>{_e(s['citations'][0]['quote'])}</q> "
+        f'<span class="nx-muted">{_e(s["citations"][0]["citation"])}</span></li>'
+        for s in cited_subjects(literature)
+    )
+    about = f"<p>{_e(LITERATURE_ABOUT)}</p><ul>{items}</ul>" if items else ""
+    return f"<section><h2>Literature</h2><p>{_e(literature_summary(literature))}</p>{about}</section>"
 
 
 def _niche_card(niche: dict, ctx: dict) -> str:
@@ -334,20 +399,20 @@ def _cell_type_table(annotation: dict) -> str:
     for c in clusters:
         by_type[c["cell_type"]].append(c)
     rows = []
-    for cell_type, cs in sorted(by_type.items(), key=lambda kv: -sum(c["n_cells"] for c in kv[1])):
+    for cell_type, cs in sorted(by_type.items(), key=lambda kv: -sum(reported_cells(c) for c in kv[1])):
         genes = sorted({g for c in cs for g in c.get("evidence_genes", [])})
         confidences = [c["confidence"] for c in cs if c.get("confidence") is not None]
         confidence = sum(confidences) / len(confidences) if confidences else None
         style = _TIER_STYLES[_tier_for(confidence)] if confidence is not None else _TIER_STYLES["low"]
         rows.append(
-            f'<tr style="{style}"><td>{_e(cell_type)}</td><td>{sum(c["n_cells"] for c in cs)}</td><td>{len(cs)}</td>'
+            f'<tr style="{style}"><td>{_e(cell_type)}</td><td>{sum(reported_cells(c) for c in cs)}</td><td>{len(cs)}</td>'
             f"<td>{_e(', '.join(genes[:10]))}</td><td>{_pct(confidence)}</td></tr>"
         )
     return (
         "<section><h2>Cell types (expression-only, provisional)</h2>"
         '<p class="nx-muted">Expression clusters named after the canonical-marker score that clearly beats every other '
         "type and is backed by significant markers of the cluster; confidence = share of bootstrap resamples of the "
-        "cluster's cells that give the same call.</p>"
+        f"cluster's cells that give the same call. {_e(withheld_calls_note(annotation))}</p>"
         '<table class="nx-table"><tr><th>cell type</th><th>cells</th><th>clusters</th><th>evidence genes</th><th>confidence</th></tr>'
         + "".join(rows)
         + "</table></section>"
@@ -448,6 +513,7 @@ def findings_context(
         "biology_ran": biology_payload is not None and "analysis" in biology_payload,
         "pathways_by_group": dict(pathways_by_group),
         "plausibility": plausibility,
+        "literature": (critic_payload or {}).get("literature"),
         "flagged_niches": flagged,
         # {agent: reason}: claims a failed null test kept out of the report
         # (agents/common.py::structure_withheld); their payloads arrive as None.
@@ -489,5 +555,6 @@ def render_findings_html(ctx: dict, *, map_png: bytes | None = None) -> str:
         )
     parts.append(_cell_type_table(ctx["annotation"]))
     parts.append(_svg_table(ctx["spatial"]))
+    parts.append(_literature(ctx.get("literature")))
     parts.append(_exports(ctx))
     return "\n".join(p for p in parts if p)

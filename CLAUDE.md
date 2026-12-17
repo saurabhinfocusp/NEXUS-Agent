@@ -74,6 +74,22 @@ python scripts/run_reference_benchmark.py --scvi --output examples_out/reference
 # Reliability plot: is a cell-type claim's confidence the chance it's right?
 python scripts/plot_calibration.py --output examples_out/calibration.png
 
+# Literature corpus Critic cites from (samples NLM's PubMed baseline; without
+# it reports say no claim was checked), then the mismatched-claim test that
+# calibrates the citation threshold
+python scripts/build_literature_corpus.py --device cuda
+python scripts/eval_literature_support.py
+
+# Null ladder for the two structure tests (choose on dev, then the rest)
+python scripts/tune_null_tests.py --split dev --output examples_out/null_tests_dev.json
+
+# Pretrain the fusion network on prepared HEST-1k data (scripts/prepare_hest.py
+# first; GPU) and score its spatial domains against expression alone on the
+# 25 labelled image sections. No trained base is deployed: none has beaten
+# expression alone (see "One fusion space" below)
+python scripts/pretrain_fusion.py --hest data/hest_pretrain --device cuda --output examples_out/fusion_hest.pt
+python scripts/eval_fusion_domains.py examples_out/fusion_hest.pt --output examples_out/fusion_domains_eval.json
+
 # Fetch one real HEST-1k sample (image + .h5ad) to exercise the real
 # pipeline path instead of the synthetic stub (needs a HF token, see the
 # script's docstring)
@@ -146,14 +162,15 @@ from agent code alone:
   everything downstream reruns. Gating only `history[-1]` let a Spatial
   confidence of 0.22 pass behind Biology's.
 - Failed null tests withhold claims
-  (`agents/common.py::structure_withheld`): no expression structure
-  (`analysis/structure.py`, parallel analysis on counts, run by Analyst
-  before normalization) withholds Analyst, Spatial and Biology; no spatial
-  structure (`DomainResult.spatially_structured`) withholds Spatial, and
+  (`agents/common.py::structure_withheld`): no expression structure (`analysis/structure.py`, parallel analysis with genes permuted
+  among cells of similar depth, run by Analyst before normalization) withholds Analyst, Spatial and Biology; no spatial
+  structure (`DomainResult.spatially_structured`: coherence above both a plain
+  and a depth-matched shuffle), or a single niche, withholds Spatial, and
   Biology then tests expression clusters instead of niches. Withheld
   producers are not gated, get no evidence, and are left out of
   `collect_report_claims`/`findings_context_for`; all withheld → escalate.
-  Test with `run_comparison.py --end-to-end --null shuffle_coords,permute_genes`.
+  Test with `run_comparison.py --end-to-end --null shuffle_coords,permute_genes,depth_only`;
+  `depth_only` is the hard one, so never judge a structure test without it.
 
 Two consequences of that shape that are easy to get wrong:
 
@@ -162,9 +179,14 @@ Two consequences of that shape that are easy to get wrong:
   `graph/build.py::escalated_message` (which follows Critic's
   `reviewed_agent`) rather than indexing `history[-2]`.
 - Vetoes are capped: after `agents/critic.py::MAX_VETOES_PER_AGENT` vetoes
-  of the same agent in one run, Critic escalates instead. Real-path agents
-  recompute a deterministic result on retry, so an uncapped veto would loop
-  until LangGraph's recursion limit.
+  of the same agent in one run, Critic escalates instead. A vetoed agent must
+  retry with a *different* method (Analyst: `annotate_cells(broad=True)`;
+  Spatial: `COARSE_DOMAIN_RESOLUTION`); a retry with the same confidence
+  escalates at once (`_retry_changed_nothing`).
+- On the real path a producer with no claims (`common.py::makes_claims`) is
+  not gated, and if none has any the run escalates. Calls below
+  `CLAIM_CONFIDENCE_FLOOR` are withheld per cell (`withheld_call`) but still
+  count in Analyst's gated confidence.
 
 Two nodes (`_report_node`, `_human_review_node`) and the
 `_with_message_logging` wrapper around every agent node all gate real work
@@ -236,17 +258,34 @@ special-casing an agent, or the benchmark stops measuring what runs.
 - A multi-section sample is detected by obs column *name*
   (`analysis/sections.py::SECTION_KEY_CANDIDATES`), never from cluster
   labels; `spatial_knn_graph` builds one graph per section.
+- Literature support (`xai/literature_rag.py::retrieve_support`) needs one
+  sentence naming the claim's subject and one of its evidence genes, plus a
+  per-embedder calibrated similarity. Don't fall back to similarity alone: it
+  cited every mismatched claim. The loaded corpus decides the embedder.
 - Enrichment confidence is bootstrap stability of the term's genes and the
-  background is the measured genes the library annotates. Don't
+  background is the measured genes the library annotates, with each gene
+  weighted by its detection rate (`enrichment.py::enrich_groups`, one FDR per
+  run). Judge changes on `by_design["matched"]`: lists drawn from the
+  background itself can't fail. Don't
   reintroduce `1 - p` confidence, whole-genome backgrounds or an
   all-measured-genes background: `benchmark/comparison.py`'s random-list
   experiment shows each of them reporting enrichment on noise.
-- Spatial domains are Louvain communities of BANKSY-style features, not a
-  chosen-k KMeans (silhouette picked 2 domains on MERFISH); `_choose_k`
-  survives only as a benchmark baseline.
-  Analyst's fused domains (`analyst/domains.py`) use the same clustering
-  over the fused embeddings and the spatial graph; KMeans remains only
-  without a graph or below 3 x `N_NEIGHBORS` cells.
+- Spatial domains are Louvain communities, not a chosen-k KMeans
+  (silhouette picked 2 domains on MERFISH); `_choose_k` survives only as a
+  benchmark baseline. Their features are expression alone
+  (`SPATIAL_WEIGHT = 0`): any neighbourhood term let shuffled tissue pass
+  the shuffled-coordinate control, which is what decides whether niches
+  are spatial. Analyst's fused domains (`analyst/domains.py`) use the same
+  clustering over the fused embeddings with neighbourhood weight
+  `FUSED_SPATIAL_WEIGHT` (0.2); KMeans remains only without a graph or
+  below 3 x `N_NEIGHBORS` cells.
+- Settings tuned against published labels (`SPATIAL_WEIGHT`,
+  `NICHE_CALIBRATION`, annotation thresholds) are chosen on
+  `benchmark/splits.py::DEV` by a rule written into
+  `examples_out/tuning_choices.json` *before* the run
+  (`scripts/tune_niches.py`, `tune_annotation.py`, `calibrate_niches.py`),
+  then scored once on `HELDOUT`. Don't change them by looking at
+  held-out or end-to-end results.
 - With `AnalyticalGoal.reference_uri`, Analyst types cells from a labelled
   reference (`analysis/reference.py`) instead of markers: label transfer
   when a row is a cell, Poisson-mixture deconvolution when it is a spot
@@ -387,10 +426,15 @@ Real-path confidences are computed from the data, not constants: Vision
 from CellPose's cell probability (`vision/segmentation.py::
 cell_confidences`), Analyst from each cell's silhouette in its
 spatial-domain assignment (`analyst/domains.py`) bounded by the cell-type
-head's softmax probability, Spatial from the share of a cell's spatial
-neighbours in its niche. A consequence for tests: spatially random or
-structureless synthetic data now scores low and is vetoed, then escalated
-at the veto cap. A real-path test that expects `pass` needs structured
+head's softmax probability, Spatial from a logistic model of neighbour
+agreement, centroid margin and niche stability calibrated against
+published labels (`analysis/spatial_domains.py::NICHE_CALIBRATION`;
+refitting it is `scripts/calibrate_niches.py`'s job, not a hand edit).
+Spatial's calibrated confidence never falls below the veto line, so
+unstructured niches are withheld by the shuffled-coordinate control
+rather than vetoed. A consequence for tests: structureless synthetic data
+still scores low on Analyst and is vetoed, then escalated at the veto
+cap. A real-path test that expects `pass` needs structured
 data (see `tests/test_graph_smoke.py::_spatially_structured_adata`) --
 don't "fix" such a failure by loosening the confidence.
 
@@ -435,10 +479,16 @@ existed is `LEGACY_FUSION_SPACE_ID` (fixed seed + VGG16). A pretrained base
 records its encoder, and Analyst raises if Vision used a different one.
 With a pretrained base, expression features come from its gene-indexed
 projector, never from a per-sample PCA.
-The fixed-seed base is untrained, so the fused path is experimental:
-its claims are `provisional` and the report says so (`ActiveFusion.trained`,
-Analyst's `payload["fusion"]`). Don't mark fused claims final without a
-trained base.
+The fused path is experimental and its claims are always `provisional`,
+whichever base is configured, and the report says so (`ActiveFusion.trained`,
+Analyst's `payload["fusion"]`). The default stays the fixed-seed base
+(`FUSION_CHECKPOINT_URI` unset). Bases pretrained on HEST-1k
+(`scripts/pretrain_fusion.py --hest`) beat the neighbour-average baseline
+on held-out reconstruction, but their domains matched published labels no
+better than expression alone, and their confidence tracked accuracy worse.
+Expression-only is the recommended Analyst path. Don't mark fused claims
+final, or deploy a base, until a domain benchmark shows it beating
+expression alone.
 
 ### The LLM layer is optional and cannot make claims
 

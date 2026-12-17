@@ -105,6 +105,11 @@ MIGRATIONS: list[tuple[str, str]] = [
         "API token expiry",
         "ALTER TABLE principals ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;",
     ),
+    (
+        "literature full-text index",
+        "CREATE INDEX IF NOT EXISTS idx_literature_chunks_words ON literature_chunks "
+        "USING gin (to_tsvector('simple', text));",
+    ),
 ]
 
 _done: set[str] = set()

@@ -94,12 +94,21 @@ regardless of how well it performs on benchmarks.
 - **Analyst Agent** — owns spatial-omics reasoning: ingestion via
   Scanpy/Squidpy, statistical analysis, cell-type and spatial-domain assignment
   on the fused representation, and biological interpretation grounded in
-  domain knowledge and literature retrieval (Article VI, RAG).
+  domain knowledge and literature retrieval (Article VI, RAG). Without an
+  image or a labelled reference it labels cells from canonical marker scores, restricted to types
+  plausible for the stated tissue; those calls are provisional (Article V,
+  Section 1), and each carries as confidence the share of the cell's
+  expression neighbours whose own best-scoring type matches the call.
 - **Critic / XAI Agent** — owns quality control and explainability. Reviews
   outputs from Vision and Analyst for internal consistency and confidence,
   triggers error-recovery re-routing when a step fails or is implausible, and
   generates the attribution evidence (Grad-CAM++, SHAP) attached to every
-  claim before it reaches the report.
+  claim before it reaches the report. Withholds results whose null test
+  fails: expression-derived claims need structure beyond genes permuted
+  among cells of similar sequencing depth, and niche and signalling claims
+  need coherence beyond coordinates shuffled both freely and among cells of
+  similar sequencing depth. The report states what was withheld and why.
+  It also records plausibility flags, which are advisory.
 
 Three additional specialist agents have been added under Section 4's
 extensibility clause below, extending the roster beyond this minimum of
@@ -108,22 +117,33 @@ four:
 - **QC Agent** — owns raw-data quality gating, ahead of Vision/Analyst.
   Computes expression-side QC metrics (total counts, genes-per-cell,
   mitochondrial fraction) and image-side QC (focus/blur, tissue-coverage
-  fraction) and produces a pass/flag/fail verdict. Because it gates whether
+  fraction) and produces a pass/flag/fail verdict. The expression score is
+  the share of cells passing per-cell filters (count floor, low-count
+  outliers, mitochondrial share), not a sample mean. Because it gates whether
   analysis proceeds at all rather than delivering a biological claim, its
   fail verdict may escalate directly to human review without first passing
   through the Critic/XAI Agent — this does not conflict with Section 2
   below, which governs *biological claims*, not upstream data-quality gates.
 - **Spatial Transcriptomics Agent** — owns spatial-neighborhood biology
   beyond the k-NN graph Analyst builds purely for fusion-attention masking:
-  neighborhood enrichment, co-occurrence, and spatial autocorrelation
-  (Moran's I) over the fused representation, producing niche/domain claims.
+  neighborhood enrichment, co-occurrence, spatial autocorrelation
+  (Moran's I) and ligand-receptor signalling between adjacent domains,
+  producing niche/domain claims. Domains are graph communities of expression
+  alone; whether they are spatial is decided by the Critic's structure test,
+  not by their features. Spatial graphs are built per tissue section. A niche
+  claim's confidence is a probability of being right, calibrated against
+  published labels on a development split, and each domain's bootstrap
+  stability is reported.
   Runs after Analyst; its output is a biological claim and is therefore
   reviewed by the Critic/XAI Agent like any other, per Section 2.
 - **Biology (Enrichment) Agent** — owns gene-set and pathway-level
   interpretation of Analyst's/the Spatial Agent's cell-type and marker
   findings: gene-set enrichment against curated pathway/ontology databases,
   protein-interaction network support, and literature grounding (Article
-  VI, RAG). Runs after the Spatial Transcriptomics Agent (or directly after
+  VI, RAG). It tests each domain's stable marker genes against the measured
+  genes the gene-set library annotates, reports only terms at FDR < 0.05, and
+  states confidence as the bootstrap stability of a term's genes, never as a
+  transform of its p-value. Runs after the Spatial Transcriptomics Agent (or directly after
   Analyst, if spatial analysis was not requested); its output is a
   biological claim and is therefore reviewed by the Critic/XAI Agent, per
   Section 2.
@@ -163,6 +183,14 @@ detect a failed, inconsistent, or implausible step from any other agent and
 re-route the task — back to the originating agent with feedback, to a
 different agent, or to human escalation (Article VII) — rather than allowing
 a bad intermediate result to propagate silently into the final report.
+An agent re-run after a veto shall use a more cautious method than the one
+vetoed (for example, broad cell classes instead of cell types, or coarser
+niches), not repeat the same calculation; a retry that leaves the confidence
+unchanged is escalated to human review. A marker-based cell-type call whose
+own confidence is below the veto threshold (0.4) is withheld individually and
+the cell reported as unnamed. Consistent with Article III, Section 2, it is
+not discarded: the report states how many calls were withheld, and they still
+count towards the confidence the Critic gates.
 
 ---
 
@@ -418,10 +446,17 @@ uses a `KernelExplainer` over the fusion layer's output (model-agnostic,
 since the graph transformer is not tree-based), with a background set of 100
 randomly sampled cells per tissue sample and the top 15 genes retained per
 claim. The RAG layer embeds the literature corpus with a biomedical sentence
-embedding model into a vector index (e.g., `pgvector`), retrieves top-k = 5
-passages, and requires cosine similarity ≥ 0.75 for a passage to qualify as a
-citation; below that threshold the claim is flagged "no supporting literature
-retrieved" per Article VI, Section 1(3), not silently uncited.
+embedding model into a vector index (e.g., `pgvector`) and retrieves at most
+5 passages per claim. A passage qualifies as a citation only if (a) one of its
+sentences names both the claim's subject (the cell type or pathway, or a
+listed synonym) and one of the genes the claim rests on, and (b) its cosine
+similarity to the claim reaches a threshold calibrated for the embedding
+model and corpus on deliberately mismatched claims: 0.91 for
+S-PubMedBert-MS-MARCO, and 0.75 for a model not yet calibrated. The
+qualifying sentence is quoted with the citation. Otherwise the claim is
+flagged "no supporting literature retrieved" per Article VI, Section 1(3),
+not silently uncited; when there is no corpus to search, the report says that
+claims were not checked, which is not the same finding.
 
 **Section 6. Fine-Tuning Parameters (Evolutionary Loop).**
 Corrections are absorbed via LoRA (rank 8–16, targeting the attention
@@ -472,13 +507,17 @@ scikit-image (focus/blur, tissue-coverage) for QC; Squidpy
 (`nhood_enrichment`, `co_occurrence`, `spatial_autocorr`) and SpatialData
 (already Article XII, Section 1's canonical container) for spatial
 transcriptomics; `gseapy` (covering Enrichr, KEGG, Reactome, and MSigDB
-Hallmark gene-set libraries), g:Profiler, and STRING's REST API for
+Hallmark gene-set libraries) and STRING's REST API for
 enrichment, alongside the same RAG literature layer used elsewhere in
-Article VI rather than a duplicate implementation.
+Article VI rather than a duplicate implementation. Enrichment tests weight
+each gene by how often genes detected at its rate are selected as markers,
+and apply one multiple-testing correction across every group, library and
+term of a run; a service that cannot be weighted this way is not used.
 
 **Section 11. Extension Specialist Output Contracts.**
 QC Agent output per sample: `{qc_verdict: pass|flag|fail, expression_metrics,
-image_metrics, qc_plot_uri}`. A `fail` verdict routes directly to human
+image_metrics, qc_plot_uri}`, with `cells_passing_fraction` among the
+expression metrics. A `fail` verdict routes directly to human
 review (Article VII, Section 3) without a Critic/XAI review, per Article
 III's QC Agent description. Spatial Transcriptomics Agent output per claim:
 `{cell_id, niche_label, supporting_statistic, confidence}` — reviewed by
@@ -507,9 +546,16 @@ implementation detail.
 | 1.1 | 2026-08-24 | Added Article XII (Technical Reference Specification), giving Articles III–VIII concrete data formats, model parameters, message schemas, XAI implementation, fine-tuning rules, and validation thresholds. Affects Core Principles 1, 2, 5, 6 (Article II). | Saurabh Gupta, Infocusp |
 | 1.2 | 2026-09-16 | Recorded the first exercise of Article III, Section 4's extensibility clause: added the QC, Spatial Transcriptomics, and Biology (Enrichment) Agents to Article III, Section 1, and their technical stacks/output contracts as Article XII, Sections 10–11. Not itself an amendment to Sections 1–3 or Article II (Section 4 pre-authorizes this), but recorded here for traceability since it changes the documented agent roster. Affects Core Principles 1 and 6 (Article II) — new claim types (niche/pathway) now require the same evidence/traceability standard as existing claims. | Saurabh Gupta, Infocusp |
 | 1.3 | 2026-11-17 | Article XII, Sections 2 and 5: made the OmiCLIP image encoder (Chen et al., Nature Methods 2025; Loki release, BSD-3-Clause, pinned revision `8e08d3a`) the default morphology encoder in place of DINOv2, kept VGG16 as the low-compute fallback and DINOv2 as an alternative, and added image-expression agreement as reported (not confidence-bearing) evidence. Section 5 now allows Grad-CAM++ over a ViT's final-block patch tokens, since OmiCLIP pools through an attentional pooler rather than its class token, which attention rollout would trace. Reason: a visual-omics encoder trained on paired H&E and transcriptomics is closer to Article V's fusion goal than a natural-image encoder, and its shared space gives a cross-modal consistency signal. Affects Core Principles 2, 4 and 5 (Article II): OmiCLIP was trained on Visium spot patches, so its use on single-cell crops is unvalidated until measured under Article VIII. | Saurabh Gupta, Infocusp |
-| 1.4 | 2026-11-27 | Article III, Section 1 (Spatial Transcriptomics, Biology and Critic duties as exercised under Section 4): the Spatial Agent now defines spatial domains from expression plus neighbourhood expression with a data-chosen count, reports per-domain bootstrap stability and a shuffled-coordinate control, builds its graph per tissue section, and tests ligand-receptor signalling between adjacent domains; the Biology Agent tests each domain's stable marker genes against the measured genes as background, reports only FDR < 0.05, and states confidence as the bootstrap stability of a term's genes rather than a transform of its p-value; the Analyst labels expression-only cells from canonical marker scores (still provisional under Article V, Section 1); the Critic records advisory plausibility flags. Reason: enrichment against the whole genome reported a targeted panel's design as biology with high stated confidence, fixed-count expression-only "niches" were not spatial claims, and a multi-section sample linked cells across slices. Affects Core Principles 1 and 4 (Article II) and founding weakness 5 (Article I, Section 3); measured on five public platforms per Article VIII (`scripts/run_benchmark.py`). | Pending ratification by the Project Lead |
-| 1.5 | 2026-12-03 | Article III, Section 1 duties and Article VI, Section 2, as revised after benchmarking against simpler baselines on 13 public datasets (MERFISH ×2, seqFISH, Slide-seqV2, Xenium, Visium, Targeted Visium; `scripts/run_comparison.py`). (1) QC Agent: the expression score is the share of cells passing per-cell filters (count floor, 5-MAD low-count outlier rule, mitochondrial share) rather than one minus the mean mitochondrial share, which rejected a normal brain Visium sample; image tissue coverage now treats the bright background of a brightfield (H&E) slide as background. The QC output (Article XII, Section 11) gains `cells_passing_fraction` in its expression metrics. (2) Spatial Transcriptomics Agent: domains are graph communities (Louvain) of the same expression-plus-neighbourhood features, replacing a k chosen by silhouette that picked two domains on both MERFISH brain sets; agreement with published labels rose (e.g. ARI 0.19 → 0.67 on Allen MERFISH). (3) Biology Agent: the enrichment universe is the measured genes that the gene-set library annotates, and g:Profiler is restricted to pathway/process sources; against all measured genes, 16–45% of random gene lists came back significant, now 0–4% on all 13 datasets. (4) Analyst (expression-only labelling): fuller canonical marker lists with per-type subprograms, brain-plausible immune types only, lower score/margin thresholds; and each cell's confidence is now the share of its expression neighbours whose own top-scoring type matches the call, replacing the cluster bootstrap share, which stated ~0.99 on calls right 46% of the time (calibration error on Slide-seqV2 0.39 → 0.06; `scripts/plot_calibration.py`). Reason: Article VI, Section 2's confidence must mean something, and each change was prompted by a measured failure rather than a design preference. No Article XII, Section 6 or 7 threshold changes. Measured against Section 7 the system is not yet production-ready: domain ARI reaches 0.58–0.67 on Allen MERFISH and the two labelled Visium brain sets and 0.35 on Moffitt MERFISH (bar: ≥ 0.70); cell typing is benchmarked as accuracy (75–93% on MERFISH, 26% on Slide-seqV2), not yet as the macro-F1 Section 7 specifies; and a generic expression-only baseline still beats both on most sets. Affects Core Principles 1 and 4 (Article II). | Pending ratification by the Project Lead |
-| 1.6 | 2026-12-09 | Article X, new Sections 4 (kill switch), 5 (governance and security in every agent, including authenticated people with roles) and 6 (one source of reference data: `data/catalog.py`, `run_data_usage`, the report's Data sources section). Implemented in `src/nexus_agent/governance/`: a kill switch with global, per-agent and per-run scopes (environment variable, in-process store, and a Postgres `kill_switch` table read by `compile_with_postgres` runs and the webapp, failing closed); per-agent policies enforced on every node's output before it enters run state; data-URI validation on every step; a `governance_audit` trail; and admin-token-protected webapp endpoints. Reason: Article III, Section 2's routing and Article VI's evidence rules were enforced only by each agent's own code; nothing stopped a faulty agent from exceeding its role, and nothing let an operator stop the system. No Article XII threshold changes. Affects Core Principle on traceability (Article II) and Article X, Section 3. | Pending ratification by the Project Lead |
+| 1.4 | 2026-11-27 | Article III, Section 1 (Spatial Transcriptomics, Biology and Critic duties as exercised under Section 4): the Spatial Agent now defines spatial domains from expression plus neighbourhood expression with a data-chosen count, reports per-domain bootstrap stability and a shuffled-coordinate control, builds its graph per tissue section, and tests ligand-receptor signalling between adjacent domains; the Biology Agent tests each domain's stable marker genes against the measured genes as background, reports only FDR < 0.05, and states confidence as the bootstrap stability of a term's genes rather than a transform of its p-value; the Analyst labels expression-only cells from canonical marker scores (still provisional under Article V, Section 1); the Critic records advisory plausibility flags. Reason: enrichment against the whole genome reported a targeted panel's design as biology with high stated confidence, fixed-count expression-only "niches" were not spatial claims, and a multi-section sample linked cells across slices. Affects Core Principles 1 and 4 (Article II) and founding weakness 5 (Article I, Section 3); measured on five public platforms per Article VIII (`scripts/run_benchmark.py`). | Saurabh Gupta, Infocusp (ratified 2026-12-17) |
+| 1.5 | 2026-12-03 | Article III, Section 1 duties and Article VI, Section 2, as revised after benchmarking against simpler baselines on 13 public datasets (MERFISH ×2, seqFISH, Slide-seqV2, Xenium, Visium, Targeted Visium; `scripts/run_comparison.py`). (1) QC Agent: the expression score is the share of cells passing per-cell filters (count floor, 5-MAD low-count outlier rule, mitochondrial share) rather than one minus the mean mitochondrial share, which rejected a normal brain Visium sample; image tissue coverage now treats the bright background of a brightfield (H&E) slide as background. The QC output (Article XII, Section 11) gains `cells_passing_fraction` in its expression metrics. (2) Spatial Transcriptomics Agent: domains are graph communities (Louvain) of the same expression-plus-neighbourhood features, replacing a k chosen by silhouette that picked two domains on both MERFISH brain sets; agreement with published labels rose (e.g. ARI 0.19 → 0.67 on Allen MERFISH). (3) Biology Agent: the enrichment universe is the measured genes that the gene-set library annotates, and g:Profiler is restricted to pathway/process sources; against all measured genes, 16–45% of random gene lists came back significant, now 0–4% on all 13 datasets. (4) Analyst (expression-only labelling): fuller canonical marker lists with per-type subprograms, brain-plausible immune types only, lower score/margin thresholds; and each cell's confidence is now the share of its expression neighbours whose own top-scoring type matches the call, replacing the cluster bootstrap share, which stated ~0.99 on calls right 46% of the time (calibration error on Slide-seqV2 0.39 → 0.06; `scripts/plot_calibration.py`). Reason: Article VI, Section 2's confidence must mean something, and each change was prompted by a measured failure rather than a design preference. No Article XII, Section 6 or 7 threshold changes. Measured against Section 7 the system is not yet production-ready: domain ARI reaches 0.58–0.67 on Allen MERFISH and the two labelled Visium brain sets and 0.35 on Moffitt MERFISH (bar: ≥ 0.70); cell typing is benchmarked as accuracy (75–93% on MERFISH, 26% on Slide-seqV2), not yet as the macro-F1 Section 7 specifies; and a generic expression-only baseline still beats both on most sets. Affects Core Principles 1 and 4 (Article II). | Saurabh Gupta, Infocusp (ratified 2026-12-17) |
+| 1.6 | 2026-12-09 | Article X, new Sections 4 (kill switch), 5 (governance and security in every agent, including authenticated people with roles) and 6 (one source of reference data: `data/catalog.py`, `run_data_usage`, the report's Data sources section). Implemented in `src/nexus_agent/governance/`: a kill switch with global, per-agent and per-run scopes (environment variable, in-process store, and a Postgres `kill_switch` table read by `compile_with_postgres` runs and the webapp, failing closed); per-agent policies enforced on every node's output before it enters run state; data-URI validation on every step; a `governance_audit` trail; and admin-token-protected webapp endpoints. Reason: Article III, Section 2's routing and Article VI's evidence rules were enforced only by each agent's own code; nothing stopped a faulty agent from exceeding its role, and nothing let an operator stop the system. No Article XII threshold changes. Affects Core Principle on traceability (Article II) and Article X, Section 3. | Saurabh Gupta, Infocusp (ratified 2026-12-17) |
+| 1.7 | 2026-12-17 | Article III, Section 1 (Spatial Transcriptomics duty as amended in 1.4) and Article VI, Section 2: (1) the Spatial Agent's domains are communities of expression alone (neighbourhood weight 0, previously 0.8 and then 0.2); spatial structure is decided by the shuffled-coordinate control, which any neighbourhood weight let pass on shuffled tissue (at 0.2: 5 of 63 development and 3 of 48 held-out runs; at 0: none), at the same agreement with published labels (held-out ARI 0.37 against 0.38). Chosen on a development split by a rule recorded beforehand (`scripts/calibrate_niches.py`, `examples_out/tuning_choices.json`). Analyst's experimental fused domains keep weight 0.2. (2) A niche claim's confidence is a calibrated probability that the call is right (the cell's published label is its niche's majority label): a logistic model of neighbour agreement, centroid margin and niche stability fitted on the development split, replacing neighbour agreement alone, which understated accuracy (MERFISH niches 90%+ pure at 0.35-0.39) and escalated three of four real MERFISH runs. On 16 held-out datasets calibration error fell from 0.23 to 0.12. The calibrated confidence varies little between samples and cannot fall below Critic's veto threshold, so Spatial is no longer vetoed on confidence; Critic's gate on niches is the structure control, which withholds them. No Article XII, Section 6 or 7 threshold changes. Affects Core Principles 1 and 4 (Article II). | Saurabh Gupta, Infocusp (ratified 2026-12-17) |
+| 1.8 | 2026-12-17 | Prompted by whole-run nulls in which only sequencing depth varied, 7 of 14 of which passed the Critic. (1) Article III, Section 1 (Critic duties): both structure tests compare with controls matched for sequencing depth; now 0 of 66 such runs pass. (2) Article IV, Section 3: a vetoed agent retries with a more cautious method, and a retry that changes nothing escalates, because retries had repeated the same calculation and never recovered a run (now 10 of 17 do); marker-based cell-type calls below 0.4 are withheld individually and counted in the report. (3) Article XII, Section 10: enrichment is weighted for detection with one correction per run, and g:Profiler, which cannot be weighted this way, is removed; function-free gene lists resembling real markers were called enriched 31% of the time, now 2%. (4) Article XII, Section 5: a citation also needs one sentence naming the claim's subject and one of its evidence genes, with a similarity threshold calibrated per embedding model, because 0.75 alone cited every mismatched claim; 10% of mismatched cell-type claims are still cited. Known limits: the structure-test settings were revised after results from every dataset had been seen, and the confidence gate in practice vetoes only the Analyst. No Article XII, Section 6 or 7 threshold changes. Affects Core Principles 1, 4 and 6 (Article II) and founding weakness 1 (Article I, Section 3). Measurements: ROADMAP.md, Supplementary Note 10. | Saurabh Gupta, Infocusp |
+
+Versions 1.4 to 1.8 were ratified together on 2026-12-17. Where their entries
+differ, the later one and the Articles above govern: the spatial features of
+1.4 and 1.5 were replaced in 1.7, and the enrichment test, the use of
+g:Profiler and the random-list result of 1.5 in 1.8.
 
 ---
 

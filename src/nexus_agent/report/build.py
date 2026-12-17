@@ -160,8 +160,9 @@ def _render_shap_item(item: dict) -> str:
 
 
 def _render_citation_item(item: dict) -> str:
-    label = item.get("title") or item.get("source") or str(item)
-    return f"<li>{html.escape(str(label))}</li>"
+    label = item.get("citation") or item.get("title") or item.get("source") or str(item)
+    quote = f'<br><q>{html.escape(str(item["quote"]))}</q>' if item.get("quote") else ""
+    return f"<li>{html.escape(str(label))}{quote}</li>"
 
 
 def _render_entry(entry: ClaimReportEntry) -> str:

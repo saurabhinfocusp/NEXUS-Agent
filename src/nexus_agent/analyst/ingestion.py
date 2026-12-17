@@ -14,8 +14,17 @@ import scanpy as sc
 import squidpy as sq
 
 
+DEPTH_KEY = "nexus_depth"
+
+
 def normalize(adata: ad.AnnData) -> ad.AnnData:
-    """Total-count normalize + log1p, in place, returning the same object."""
+    """Total-count normalize + log1p, in place, returning the same object.
+    Each cell's total before normalization is kept in `obs[DEPTH_KEY]`: the
+    null controls need to know what depth alone would produce
+    (`analysis/spatial_domains.py`)."""
+    import numpy as np
+
+    adata.obs[DEPTH_KEY] = np.asarray(adata.X.sum(axis=1), dtype=np.float64).ravel()
     sc.pp.normalize_total(adata)
     sc.pp.log1p(adata)
     return adata

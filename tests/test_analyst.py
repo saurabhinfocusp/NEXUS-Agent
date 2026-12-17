@@ -20,6 +20,7 @@ from anndata import AnnData
 
 from nexus_agent.agents.analyst import _ingest_and_fuse
 from nexus_agent.agents.common import build_envelope
+from nexus_agent.analyst.ingestion import normalize
 from nexus_agent.shared.config import settings
 from nexus_agent.shared.schemas import AgentName
 
@@ -265,9 +266,11 @@ def test_configured_pretrained_base_is_used_with_its_own_projector(monkeypatch):
         analyst._load_pretrained_base.cache_clear()
 
     assert len(claims) == 20
-    # a trained base is a real fusion: its claims are final, not provisional
+    # a trained base is reported as trained, but no base has been shown to
+    # beat expression alone, so its claims stay provisional
     assert fusion["trained"] is True
-    assert all(not c.provisional for c in claims)
+    assert all(c.provisional for c in claims)
+    assert any("not been shown to beat expression alone" in line for line in reasoning)
     assert all(
         p["source_expression_profile"]["fusion_space_id"] == f"{base.base_id}|test-stub" for p in provenance
     )
@@ -316,3 +319,55 @@ def test_fused_path_aligns_spot_level_vision_by_barcode(monkeypatch):
     monkeypatch.setattr("nexus_agent.learning.celltyping.latest_promoted_checkpoint_bytes", lambda dsn: None)
     claims, *_ = _ingest_and_fuse(state, "s3://fake/expr.h5ad", vision_ran=True)
     assert [c.cell_id for c in claims] == list(adata.obs_names)
+
+
+def _typed_expression():
+    """60 cells of two clear types and 30 of none."""
+    rng = np.random.default_rng(2)
+    genes = ["GAD1", "GAD2", "SLC32A1", "AQP4", "GFAP", "SLC1A3"] + [f"FILL{i}" for i in range(14)]
+    x = rng.poisson(2, size=(90, len(genes))).astype(np.float32)
+    x[:30, 0:3] += 30
+    x[30:60, 3:6] += 30
+    adata = AnnData(X=x, obs=pd.DataFrame(index=[f"c{i}" for i in range(90)]), var=pd.DataFrame(index=genes))
+    normalize(adata)
+    return adata
+
+
+def _expression_state(history=()):
+    from nexus_agent.shared.schemas import AnalyticalGoal
+
+    state = _state_with_vision_cells(1)
+    goal = AnalyticalGoal(sample_id="s", modalities=["expression"], tissue="brain")
+    return {**state, "goal": goal, "image_uri": None, "history": list(history)}
+
+
+def test_calls_below_the_claim_floor_are_withheld_but_still_gate_the_run(monkeypatch):
+    from nexus_agent.agents import analyst as module
+    from nexus_agent.analysis import annotation
+
+    real = annotation.neighbourhood_agreement
+
+    def weak_first_type(*args, **kwargs):
+        confidences = np.array(real(*args, **kwargs))
+        confidences[:30] = 0.2
+        return confidences
+
+    monkeypatch.setattr(annotation, "neighbourhood_agreement", weak_first_type)
+    claims, confidence, reasoning, summary = module._annotate_expression_only(_expression_state(), _typed_expression(), "s3://b/x.h5ad")
+
+    assert all(c.cell_type is None and c.withheld_confidence == 0.2 for c in claims[:30])
+    assert all(c.withheld_call == "Inhibitory neuron" for c in claims[:30])
+    assert all(c.cell_type == "Astrocyte" and c.withheld_call is None for c in claims[30:60])
+    # 30 unnamed cells' placeholder confidence is not averaged in.
+    assert confidence == pytest.approx((30 * 0.2 + sum(c.confidence for c in claims[30:60])) / 60)
+    assert (summary["n_calls"], summary["n_calls_withheld"]) == (60, 30)
+    assert sum(c["n_reported"] for c in summary["clusters"]) == 30
+
+
+def test_analyst_retries_a_veto_with_broad_classes(monkeypatch):
+    from nexus_agent.agents import analyst as module
+
+    monkeypatch.setattr(module, "is_retry_after_veto", lambda state, agent: True)
+    claims, _, _, summary = module._annotate_expression_only(_expression_state(), _typed_expression(), "s3://b/x.h5ad")
+    assert {c.cell_type for c in claims[:60]} == {"Neuron", "Glial cell"}
+    assert summary["type_level"] == "broad class"

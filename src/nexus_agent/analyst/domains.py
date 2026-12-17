@@ -94,10 +94,10 @@ def assign_domains(fused: np.ndarray, adjacency=None) -> tuple[list[str | None],
 def _louvain_domains(fused: np.ndarray, adjacency) -> tuple[list[str | None], np.ndarray, list[str]]:
     from sklearn.metrics import silhouette_samples
 
-    from nexus_agent.analysis.spatial_domains import SPATIAL_WEIGHT, augmented_features, cluster_domains
+    from nexus_agent.analysis.spatial_domains import FUSED_SPATIAL_WEIGHT, augmented_features, cluster_domains
 
     n_cells = fused.shape[0]
-    features = augmented_features(fused, adjacency)
+    features = augmented_features(fused, adjacency, spatial_weight=FUSED_SPATIAL_WEIGHT)
     labels = np.asarray(cluster_domains(features))
     k = len(set(labels.tolist()))
     if k < 2:
@@ -110,8 +110,8 @@ def _louvain_domains(fused: np.ndarray, adjacency) -> tuple[list[str | None], np
     confidences = np.clip((per_cell + 1.0) / 2.0, 0.0, 1.0)
     reasoning = [
         f"assigned {k} spatial domain(s) by Louvain over the fused representation with each cell's "
-        f"spatial neighbours' mean beside it (spatial weight {SPATIAL_WEIGHT}; the Spatial agent's "
-        f"clustering), mean silhouette {per_cell.mean():.2f}; per-cell confidence is the cell's own "
+        f"spatial neighbours' mean beside it (spatial weight {FUSED_SPATIAL_WEIGHT}; the Spatial agent's "
+        f"community detection), mean silhouette {per_cell.mean():.2f}; per-cell confidence is the cell's own "
         "silhouette rescaled to [0, 1]"
     ]
     return [f"domain_{int(label)}" for label in labels], confidences, reasoning

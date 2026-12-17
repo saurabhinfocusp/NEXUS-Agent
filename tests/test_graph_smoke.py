@@ -45,7 +45,7 @@ def _spatially_structured_adata():
     from anndata import AnnData
 
     rng = np.random.default_rng(0)
-    n_per_region, n_genes = 8, 20
+    n_per_region, n_genes = 60, 20
     left = rng.poisson(5, size=(n_per_region, n_genes))
     right = rng.poisson(5, size=(n_per_region, n_genes))
     left[:, : n_genes // 2] += 80  # program A
@@ -255,23 +255,13 @@ def test_run_spatial_analysis_flag_off_skips_spatial():
 
 
 def _patch_biology_network_backends(monkeypatch):
-    # Fast/Docker-free: no real Enrichr/g:Profiler/STRING/literature-RAG
+    # Fast/Docker-free: no real Enrichr/STRING/literature-RAG
     # network calls -- every backend is short-circuited to "nothing found",
     # which is still a valid (stub-fallback) Biology output.
-    import gprofiler
     import gseapy
     import requests
 
     monkeypatch.setattr(gseapy, "enrichr", lambda **kwargs: type("R", (), {"results": __import__("pandas").DataFrame()})())
-
-    class _FakeGProfiler:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def profile(self, organism, query):
-            return __import__("pandas").DataFrame()
-
-    monkeypatch.setattr(gprofiler, "GProfiler", _FakeGProfiler)
 
     def _fake_post(url, data=None, timeout=None):
         raise RuntimeError("network disabled in fast tests")
@@ -311,10 +301,8 @@ def test_run_enrichment_analysis_flag_routes_analyst_through_biology_before_crit
         AgentName.BIOLOGY,
         AgentName.CRITIC,
     ]
-    # All enrichment backends are mocked to return nothing here, so Biology
-    # falls back to its low-confidence placeholder claim (agents/biology.py)
-    # -- below Critic's escalate threshold by design, so this terminates via
-    # human_review rather than looping (see that fallback's docstring).
+    # Six structureless cells: no cell type can be named and there is no
+    # group to test, so no agent claims anything and Critic escalates.
     assert result["verdict"] == Verdict.ESCALATE
 
 

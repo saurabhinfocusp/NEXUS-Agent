@@ -300,8 +300,8 @@ items for later phases rather than silently resolved.
       `no_supporting_literature_retrieved` (Art. VI §1.3), never silently
       uncited. **Corpus is a small (35-entry) hand-authored starter set**
       (`xai/data/starter_corpus.json`) proving the mechanics end-to-end, not
-      a real literature database — the "literature corpus source" open
-      question below remains genuinely open.
+      a real literature database. **Superseded 2026-12-17**: see "Null tests,
+      enrichment, gate and literature" below.
 - [x] `S` Confidence-weighted report rendering (`report/build.py`):
       `HIGH_CONFIDENCE_THRESHOLD`/`MEDIUM_CONFIDENCE_THRESHOLD` (new
       engineering values, same disclosure style as `critic.py`'s
@@ -569,8 +569,9 @@ live API.**
       base, fused claims are `provisional` (Art. V §1: random weights are not
       a fusion), Analyst's payload carries `fusion.trained = false`, and the
       report lists it as a limitation. A trained base at
-      `FUSION_CHECKPOINT_URI` lifts all three. Pretraining one on real
-      tissue waits on spot-level Vision (see the open items below).
+      `FUSION_CHECKPOINT_URI` sets `fusion.trained = true` but no longer
+      makes claims final: no trained base has yet beaten expression alone
+      (see "Train a fusion base on real paired data" below).
 - [x] **Fusion-base id.** Provenance rows and cell-type checkpoints record
       the base their embeddings came from. Analyst and Critic's SHAP ignore
       a promoted checkpoint trained on another base, and the fine-tune cycle
@@ -705,10 +706,10 @@ Still open from it:
       neighbourhood_agreement`, `scripts/plot_calibration.py`): a claim's
       confidence was its cluster's bootstrap share, ~1.0 for any cluster of
       a few hundred cells -- on Slide-seqV2 claims at 0.99 were right 46%
-      of the time (ECE 0.39). It is now the share of the cell's 15
+      of the time (ECE 0.40). It is now the share of the cell's 15
       expression neighbours whose own top-scoring type is the one called:
-      ECE 0.11 / 0.19 / 0.06 on MERFISH / Allen MERFISH / Slide-seqV2
-      (before 0.12 / 0.02 / 0.39), erring low where it misses, and keeping
+      ECE 0.10 / 0.19 / 0.06 on MERFISH / Allen MERFISH / Slide-seqV2
+      (before 0.13 / 0.02 / 0.40; rerun 2026-12-16 with the tuned settings), erring low where it misses, and keeping
       only high-confidence claims now raises accuracy (Slide-seqV2: 51% of
       all claims right, ~90% of the top 15%).
 - [ ] Allen MERFISH is now underconfident (claims at ~0.3 are right ~85%
@@ -717,12 +718,39 @@ Still open from it:
       ground truth here yet.
 - [ ] Cell typing still trails a naive baseline on two of three sets:
       Louvain clusters named by top-marker overlap (what a code-writing
-      agent typically writes), with the same marker list, get 89% / 79% /
-      46% (NEXUS 75% / 93% / 31%). On Slide-seqV2 both are ~50% precise:
+      agent typically writes), with the same marker list, get 88% / 86% /
+      49% of all cells right on Moffitt MERFISH / Allen MERFISH /
+      Slide-seqV2 at full size (NEXUS 75% / 95% / 36%). On Slide-seqV2 both are ~50% precise:
       its beads mix cells. Reference-based label transfer is the real fix.
-- [ ] Targeted vs parent Visium agree on niches (ARI 0.96 on the same
-      spots) but not on cell types: the annotation named 23% vs 4% of
-      spots and no spot both ways alike.
+- [ ] Targeted vs parent Visium agree poorly on niches (ARI 0.32 on the
+      same 3,000 spots) and on cell types: 9% of spots are named in both
+      libraries, and those agree on 7%.
+- [x] The niche spatial weight (0.8 -> 0.2) and annotation score floor
+      (0.2 -> 0.1) were chosen on a development split
+      (`scripts/tune_niches.py`, `scripts/tune_annotation.py`,
+      `examples_out/tuning_choices.json`); held-out niche ARI rose 0.30 ->
+      0.38. The cost (rerun 2026-12-16): Spatial's neighbourhood confidence
+      fell, three of four real MERFISH runs escalated (Spatial 0.35-0.39)
+      although their niches were 75-96% pure.
+- [x] Spatial's confidence calibrated, and the weight retuned with the
+      gate in the objective (`scripts/calibrate_niches.py`, 2026-12-17; rule
+      recorded before the run). Calibration: logistic model of neighbour
+      agreement, centroid margin and niche stability against niche purity;
+      held-out ECE 0.23 -> 0.12. Weight: 0 (expression-only niches), the
+      only candidate with no shuffled-coordinate run called structured
+      (0.2: 5/63 dev, 3/48 held-out), held-out ARI 0.37 vs 0.38. Constitution
+      1.7, ratified 2026-12-17. Rerun end to end (2026-12-17, backups in
+      `examples_out/pre_rerun_20261217/`): Spatial is never vetoed, real runs
+      sent to review fell from 7 to 3 (28-dataset set 2 -> 1, CELLxGENE
+      4 -> 2, Squidpy set 1 -> 0; each remaining one an Analyst veto), all
+      MERFISH sections pass, and every null control still withholds.
+      Full-size niche ARI 0.97 on Allen and 0.50 on Moffitt MERFISH.
+- [ ] Spatial's calibrated confidence is 0.65-0.68 on every run (purity 0.31-0.96) and
+      can't reach the veto band: it says how often niche calls are right,
+      not which runs are wrong (no label-free measure tracked niche purity
+      across datasets, rank correlation <= 0.3). Niches are gated by the
+      shuffled-coordinate control alone; a run-level accuracy signal is
+      still missing.
 - [ ] Whole-transcriptome samples report hundreds of terms per niche, led
       by ribosome/translation housekeeping sets, and Biology's confidence
       (gene stability) sits near 1.0 there, so it doesn't rank them.
@@ -738,16 +766,16 @@ are also accepted as an upload, loose or zipped.
       from the matrix and kept as per-cell QC counts; pixels converted to
       microns from the FOV file; FOVs stored as `fov_id` so the spatial
       graph isn't cut at tile borders.
-- [x] Cell typing on the lymph node (2,000 cells x 3 seeds): NEXUS 0.58
-      of all cells named correctly (precision 0.84 at coverage 0.70),
+- [x] Cell typing on the lymph node (2,000 cells x 3 seeds): NEXUS 0.65
+      of all cells named correctly (precision 0.83 at coverage 0.79),
       agent-style baseline 0.62, per-cell argmax 0.34. APC,
       interferon-stimulated, epithelial and "nonspecific" cells are not
       scored.
 - [x] Enrichment false positives on random panel lists: 0-4% (genome
       background 2-16%).
 - [x] End to end, 3,000 cells each: 3/3 `pass`, QC passing 99-100%.
-- [ ] Niches can't be scored: the only labels are cell types (ARI 0.09
-      against them; Louvain on expression 0.27), and 2,000 cells sampled
+- [ ] Niches can't be scored: the only labels are cell types (ARI 0.31
+      against them; Louvain on expression 0.38), and 2,000 cells sampled
       from a 1.85M-cell section are too sparse for a spatial graph.
 - [ ] The protein panel is stored (`obsm["protein"]`) but no agent
       analyses it, and the morphology stains (`obsm["morphology_stains"]`)
@@ -789,7 +817,7 @@ other experiment-B methods (2,000 cells x 3 seeds; correct of all):
 | Moffitt MERFISH | 0.75 | 0.86 | 0.50 |
 | Allen MERFISH | 0.93 | 0.80 | 0.61 |
 | Slide-seqV2 | 0.34 | 0.45 | 0.45 |
-| CosMx 6K lymph node | 0.58 | 0.62 | 0.63 |
+| CosMx 6K lymph node | 0.65 | 0.62 | 0.63 |
 
 - [x] Not adopted: clearly worse on both mouse MERFISH panels, level with
       the agent-style baseline elsewhere; on the lymph node it calls 74%
@@ -878,10 +906,35 @@ have no published labels, so only C, D and F apply:
       and on pull requests. The integration suite is not run in CI. There
       is still no lint, format or type-check step.
 
+### Null tests, enrichment, gate and literature (2026-12-17, Constitution v1.8)
+
+- [x] Depth-only null (`make_null(kind="depth_only")`): one population, only
+      sequencing depth varies. 7 of 14 such runs passed Critic. Both structure
+      tests now use depth-matched controls (`analysis/structure.py`,
+      `spatial_domains.py::DEPTH_BLOCK_CELLS`); 0 of 66 pass through the full
+      graph, 0 of 264 simulations on unused seeds. Settings were revised after
+      all splits had been seen (`examples_out/tuning_choices.json`).
+- [x] Enrichment is weighted for detection (`enrichment.py::enrich_groups`),
+      one FDR per run; g:Profiler removed. Function-free lists resembling real
+      markers: 31% -> 2% called enriched. Whole-run rate 4%, up to 33%
+      (visium_human_fetal_lung).
+- [x] A veto changes the method (broad cell classes; coarser niches), a retry
+      that changes nothing escalates, calls below 0.4 are withheld one by one.
+      10 of 17 vetoed real runs recover.
+- [x] Literature: PubMed corpus (`scripts/build_literature_corpus.py`) and
+      sentence-level support. Art. XII §5's similarity >= 0.75 alone cited
+      100% of mismatched claims (`scripts/eval_literature_support.py`).
+- [ ] Spatial and Biology never reach the veto line on real data, so the
+      confidence gate in practice governs Analyst only.
+- [ ] Sensitivity to weak real structure (planted signals) is unmeasured.
+- [ ] Moffitt MERFISH loses its niches to the depth-matched control.
+- [ ] Image, full-size and reference-typing runs were not repeated.
+- [ ] Niche markers are tested on clusters made from the same cells.
+
 ### Known open work
 
 Beyond the scope reductions disclosed per phase above (StarDist, DINOv2
-attention rollout, starter literature corpus, hashing embedder, the
+attention rollout, the
 refiner-not-LoRA fine-tune path) and the Art. VIII checklist below:
 
 **Scientific core**
@@ -904,9 +957,26 @@ refiner-not-LoRA fine-tune path) and the Art. VIII checklist below:
       Space Ranger's registration, but CellPose cells are still never
       matched to expression rows (Xenium H&E is unregistered), and
       `data/container.py::check_registration` is not called by the pipeline.
-- [ ] Train a fusion base on real paired data with OmiCLIP morphology
-      (the mechanism exists, see "Trust layer"; the fusion weights in use
-      are still fixed-seed random).
+- [x] Train a fusion base on real paired data with OmiCLIP morphology
+      (`scripts/prepare_hest.py`, `scripts/pretrain_fusion.py --hest`):
+      731 HEST-1k samples from 91 studies, studies held out whole, masked
+      reconstruction with per-section centring, input scaling and a
+      hidden-modality marker, optional contrastive term. **Not deployed.**
+      The best base (606 training samples) beat the neighbour-average
+      baseline on held-out reconstruction by 0.2% (0.6951 vs 0.6965); the
+      contrastive variant failed it (0.87) and its image-to-expression
+      retrieval stayed near chance (~2%) on held-out studies. On 25
+      labelled sections, Louvain domains over the trained fusion reached
+      mean ARI 0.33-0.34 against 0.32 for expression alone, winning on 13
+      of 25; it helped on TLS kidney/lung (+0.07 to +0.14) and hurt on
+      standard Visium (-0.05 to -0.08), and its confidence tracked
+      accuracy worse (correlation 0.36-0.54 vs 0.63). So the default stays
+      the fixed-seed base, fused claims are provisional with any base, and
+      expression-only is the recommended path.
+- [ ] A fusion objective that beats expression alone on domains. The
+      gains concentrate in immune-structure (TLS) tissue, which suggests
+      testing frozen image features as an extra Spatial domain feature
+      before more end-to-end fusion training.
 - [ ] Validate OmiCLIP on single-cell crops, and test `modality_agreement`
       as an error detector with `benchmark/governance.py` before letting it
       affect confidence.
@@ -1007,8 +1077,9 @@ phases at once:
    `pgvector` index, top-k + similarity-threshold retrieval, the
    "no supporting literature retrieved" flag) are real and proven against a
    small (35-entry) hand-authored starter corpus
-   (`xai/data/starter_corpus.json`) — licensing and ingestion scope for a
-   *real* literature corpus is still open.
+   (`xai/data/starter_corpus.json`) . Since 2026-12-17 a
+   PubMed corpus is built locally and not redistributed; whether one can be
+   shipped is still open.
 3. **Partially resolved:** Phase 3's AJI harness is proven against DSB2018
    (fluorescence nuclei demo data, no login required) — 0.791 mean AJI,
    3 images. This is NOT one of Art. VIII §1's four required platform types

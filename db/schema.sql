@@ -59,6 +59,9 @@ CREATE TABLE IF NOT EXISTS literature_chunks (
     embedding_model_version TEXT NOT NULL,
     created_at              TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Retrieval first narrows to passages naming one of a claim's genes.
+CREATE INDEX IF NOT EXISTS idx_literature_chunks_words ON literature_chunks
+    USING gin (to_tsvector('simple', text));
 
 -- Phase 4 (Art. VI §3): explainability artifacts stored as first-class
 -- outputs, retrievable independently of the narrative report text.

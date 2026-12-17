@@ -46,7 +46,7 @@ def main() -> None:
                         help="where D saves each run's report.md, map, tables and HTML (one folder per dataset)")
     parser.add_argument(
         "--null", default="",
-        help="with --end-to-end, also run D on null data: comma list of shuffle_coords,permute_genes",
+        help="with --end-to-end, also run D on null data: comma list of shuffle_coords,permute_genes,depth_only",
     )
     parser.add_argument(
         "--keep-db-rows", action="store_true",

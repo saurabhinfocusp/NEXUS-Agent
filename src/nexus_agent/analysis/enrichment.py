@@ -15,11 +15,25 @@ tested. Only terms with `FDR < ENRICHMENT_MAX_FDR` are reported.
 
 Why "that the library annotates": marker lists are biased towards
 well-studied genes, so against every measured gene (most of which no
-pathway contains) almost any list looks enriched. Measured on random panel
-gene lists (`benchmark/comparison.py`, experiment C), 16-45% of them came
-back with a significant KEGG term against all measured genes, and 0-1%
-against the annotated measured genes (expected: <= 5%). This is the
+pathway contains) almost any list looks enriched. This is the
 GOseq/g:Profiler "annotated domain" convention.
+
+**Detection bias.** The background alone is not enough. A marker has to be
+detected well enough to be significant, so marker lists are drawn from the
+well-expressed genes, and well-expressed genes share pathways (ribosome,
+translation, oxidative phosphorylation) whatever the tissue does. Random
+genes matched to the real markers' detection rates came back "enriched" in
+43% of lists on average over the development datasets with the plain
+hypergeometric test. So, as GOseq does for transcript length (Young et al.
+2010), each gene gets a weight, how often genes detected as often as it is
+become markers in this sample (`selection_weights`), and a term is tested
+with Wallenius' noncentral hypergeometric distribution at the odds its
+genes' weights imply. The benchmark's "matched" design measures this
+(`benchmark/comparison.py::enrichment_false_positives`); lists drawn evenly
+from the background cannot, because they satisfy the test's null exactly.
+
+Every library and every group of a run is corrected together
+(`enrich_groups`), so the FDR is the run's, not one library's.
 
 Library gene sets are upper-case human-style symbols (Enrichr serves its
 mouse libraries the same way); matching is case-insensitive
@@ -42,15 +56,19 @@ MIN_OVERLAP = 2
 # power; larger than the max are too generic to say anything.
 MIN_SET_SIZE_IN_BACKGROUND = 3
 MAX_SET_SIZE_IN_BACKGROUND = 500
+# Smoothing of the detection-bias weights, as a share of the measured genes,
+# and the smallest weight relative to the largest.
+WEIGHT_BANDWIDTH = 0.02
+MIN_RELATIVE_WEIGHT = 1e-3
 
 LIBRARIES: dict[str, list[str]] = {
-    "human": ["KEGG_2021_Human", "Reactome_2022", "MSigDB_Hallmark_2020"],
-    "mouse": ["KEGG_2019_Mouse", "Reactome_2022", "MSigDB_Hallmark_2020"],
+    "human": ["KEGG_2021_Human", "Reactome_2022", "MSigDB_Hallmark_2020", "GO_Biological_Process_2023", "WikiPathway_2023_Human"],
+    "mouse": ["KEGG_2019_Mouse", "Reactome_2022", "MSigDB_Hallmark_2020", "GO_Biological_Process_2023", "WikiPathways_2024_Mouse"],
 }
 # Libraries that are not native to the species they are used for.
 CROSS_SPECIES_LIBRARIES: dict[str, set[str]] = {
     "human": set(),
-    "mouse": {"Reactome_2022", "MSigDB_Hallmark_2020"},
+    "mouse": {"Reactome_2022", "MSigDB_Hallmark_2020", "GO_Biological_Process_2023"},
 }
 
 
@@ -97,60 +115,142 @@ def benjamini_hochberg(p_values: np.ndarray) -> np.ndarray:
     return out
 
 
-def over_representation(
+def selection_weights(lists: list[list[str]], genes: list[str], detection: np.ndarray) -> dict[str, float]:
+    """Per measured gene (by `symbol_key`), the relative chance that a gene
+    detected as often as it is ends up in one of `lists`: the share of lists
+    each gene is in, smoothed over genes ranked by `detection` and made
+    non-decreasing (as GOseq constrains its weighting function; it also stops
+    a small panel's curve from tracing the marker genes themselves). Genes
+    detected equally often get the same weight."""
+    from scipy.ndimage import gaussian_filter1d
+    from sklearn.isotonic import IsotonicRegression
+
+    keys = [symbol_key(g) for g in genes]
+    n = len(keys)
+    if n == 0 or not lists:
+        return {k: 1.0 for k in keys}
+    index = {k: i for i, k in enumerate(keys)}
+    chosen = np.zeros(n)
+    for names in lists:
+        for g in names:
+            if symbol_key(g) in index:
+                chosen[index[symbol_key(g)]] += 1.0 / len(lists)
+    detection = np.asarray(detection, dtype=np.float64)
+    _, group = np.unique(detection, return_inverse=True)
+    tied = np.bincount(group, weights=chosen) / np.bincount(group)
+    order = np.argsort(detection, kind="stable")
+    smooth = gaussian_filter1d(tied[group][order], max(5.0, WEIGHT_BANDWIDTH * n), mode="nearest")
+    curve = IsotonicRegression(increasing=True).fit_transform(np.arange(n), smooth)
+    # No gene is impossible: a floor keeps odds finite.
+    curve = np.maximum(curve, max(curve.max() * MIN_RELATIVE_WEIGHT, 1e-12))
+    by_group = np.bincount(group[order], weights=curve) / np.bincount(group)
+    return dict(zip(keys, by_group[group]))
+
+
+def _term_tests(
     query: list[str],
     background: list[str],
     gene_sets: dict[str, tuple[str, ...]],
-) -> list[dict]:
-    """Every term tested, with p, BH FDR, odds ratio and overlapping genes
-    (in the sample's own spelling), sorted by p. Caller filters on FDR."""
-    from scipy.stats import hypergeom
+    annotated_universe: bool,
+    weights: dict[str, float] | None,
+) -> tuple[list[dict], int]:
+    """`(a row per term with >= MIN_OVERLAP hits, number of terms tested)`,
+    without multiple-testing correction."""
+    from scipy.stats import hypergeom, nchypergeom_wallenius
 
     annotated = {g for genes in gene_sets.values() for g in genes}
     spelling = {symbol_key(g): str(g) for g in background}
-    universe = set(spelling) & annotated
+    universe = set(spelling) & annotated if annotated_universe else set(spelling)
     hits = {symbol_key(g) for g in query} & universe
     n_universe, n_query = len(universe), len(hits)
     if n_query == 0:
-        return []
+        return [], 0
+    total_weight = sum(weights[g] for g in universe) if weights is not None else 0.0
 
-    rows = []
+    rows, n_tested = [], 0
     for term, genes in gene_sets.items():
         members = set(genes) & universe
         set_size = len(members)
         if not (MIN_SET_SIZE_IN_BACKGROUND <= set_size <= MAX_SET_SIZE_IN_BACKGROUND):
             continue
+        # Counted even without enough overlap to test, so dropping
+        # zero-overlap terms doesn't make the correction lenient.
+        n_tested += 1
         overlap = hits & members
         k = len(overlap)
         if k < MIN_OVERLAP:
             continue
-        p = float(hypergeom.sf(k - 1, n_universe, set_size, n_query))
+        bias = 1.0
+        if weights is not None and set_size < n_universe:
+            inside = sum(weights[g] for g in members)
+            outside = (total_weight - inside) / (n_universe - set_size)
+            bias = (inside / set_size) / outside
+        if abs(bias - 1.0) < 1e-6:
+            p = float(hypergeom.sf(k - 1, n_universe, set_size, n_query))
+        else:
+            p = float(nchypergeom_wallenius.sf(k - 1, n_universe, set_size, n_query, bias))
         # Haldane-corrected odds ratio of the 2x2 table.
         a, b = k + 0.5, n_query - k + 0.5
         c, d = set_size - k + 0.5, n_universe - set_size - n_query + k + 0.5
         rows.append(
             {
                 "term": term,
-                "p_value": p,
+                "p_value": min(1.0, max(0.0, p)),
                 "odds_ratio": float((a * d) / (b * c)),
+                "detection_bias": float(bias),
                 "overlap": sorted(spelling[g] for g in overlap),
                 "set_size": set_size,
                 "query_size": n_query,
                 "background_size": n_universe,
             }
         )
+    return rows, n_tested
+
+
+def _add_fdr(rows: list[dict], n_tested: int) -> list[dict]:
     if not rows:
         return []
-    # BH over every term the query could have hit, not only those with
-    # overlap >= MIN_OVERLAP, so dropping zero-overlap terms doesn't make
-    # the correction lenient.
-    n_tested = sum(
-        1
-        for genes in gene_sets.values()
-        if MIN_SET_SIZE_IN_BACKGROUND <= len(set(genes) & universe) <= MAX_SET_SIZE_IN_BACKGROUND
-    )
-    p_all = np.array([r["p_value"] for r in rows] + [1.0] * max(0, n_tested - len(rows)))
-    fdr = benjamini_hochberg(p_all)[: len(rows)]
-    for row, q in zip(rows, fdr):
+    p = np.array([r["p_value"] for r in rows] + [1.0] * max(0, n_tested - len(rows)))
+    for row, q in zip(rows, benjamini_hochberg(p)):
         row["fdr"] = float(q)
     return sorted(rows, key=lambda r: r["p_value"])
+
+
+def over_representation(
+    query: list[str],
+    background: list[str],
+    gene_sets: dict[str, tuple[str, ...]],
+    *,
+    annotated_universe: bool = True,
+    weights: dict[str, float] | None = None,
+) -> list[dict]:
+    """One list against one library: every term tested, with p, BH FDR, odds
+    ratio and overlapping genes (in the sample's own spelling), sorted by p.
+    Caller filters on FDR. `weights` (`selection_weights`) corrects for
+    detection bias.
+
+    The universe is the background genes the library annotates. With
+    `annotated_universe=False` it is every background gene; that, and a
+    call without `weights`, exist for the benchmark's comparisons. The
+    pipeline uses `enrich_groups`."""
+    return _add_fdr(*_term_tests(query, background, gene_sets, annotated_universe, weights))
+
+
+def enrich_groups(
+    groups: dict[str, list[str]],
+    background: list[str],
+    libraries: dict[str, dict[str, tuple[str, ...]]],
+    detection: np.ndarray,
+) -> list[dict]:
+    """What Biology runs: every group's genes against every library, weighted
+    for detection bias, with one BH correction over all of them. Rows as
+    `over_representation`, plus `group` and `library`. `detection`: share of
+    cells each background gene is detected in."""
+    weights = selection_weights(list(groups.values()), background, detection)
+    rows, n_tested = [], 0
+    for library, gene_sets in libraries.items():
+        for group, query in groups.items():
+            found, tested = _term_tests(query, background, gene_sets, True, weights)
+            n_tested += tested
+            rows.extend({**r, "group": group, "library": library} for r in found)
+    return _add_fdr(rows, n_tested)

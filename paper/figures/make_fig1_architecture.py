@@ -67,7 +67,7 @@ def panel_a(ax):
     ax.set_ylim(0, 42)
     ax.axis("off")
     ax.text(0, 41.5, "a", fontsize=10, fontweight="bold", va="top")
-    ax.text(3.5, 41.1, "Agent graph: deterministic routing; every claim passes Critic", fontsize=7.5, va="top", color=INK_2)
+    ax.text(3.5, 41.1, "Agent graph: deterministic routing; Critic gates every claim producer", fontsize=7.5, va="top", color=INK_2)
 
     y, w, h = 24, 9.2, 8.5
     xs = {"sample": 5.5, "coord": 16.5, "qc": 27.5, "vision": 38.5, "analyst": 49.5, "spatial": 60.5,
@@ -79,7 +79,7 @@ def panel_a(ax):
     box(ax, xs["analyst"], y, w, h, "Analyst", "fusion, cell\ntypes", edge=PRODUCER, fill=PRODUCER_FILL)
     box(ax, xs["spatial"], y, w, h, "Spatial", "niches, L-R,\nMoran's I", edge=PRODUCER, fill=PRODUCER_FILL, dashed=True)
     box(ax, xs["biology"], y, w, h, "Biology", "pathway\nenrichment", edge=PRODUCER, fill=PRODUCER_FILL, dashed=True)
-    box(ax, xs["critic"], y, w + 1, h + 1, "Critic", "thresholds,\ncontrols,\nevidence", edge=CRITIC, fill=CRITIC_FILL)
+    box(ax, xs["critic"], y, w + 1, h + 1, "Critic", "gates each\nproducer;\nnull controls", edge=CRITIC, fill=CRITIC_FILL)
     box(ax, xs["report"], y, w - 1, h, "Report", "HTML +\nMarkdown", fill=TERMINAL_FILL)
     box(ax, 55, 5.5, 13, 6, "Human review", "queue, corrections", fill=TERMINAL_FILL)
 
@@ -89,27 +89,29 @@ def panel_a(ax):
         left = xs[b] - w / 2 - (0.5 if b == "critic" else 0) + (0.5 if b == "report" else 0)
         color = CRITIC if a == "critic" else LINE
         arrow(ax, (right + 0.3, y), (left - 0.3, y), color=color)
-    ax.text((xs["critic"] + xs["report"]) / 2 + 0.3, y - 2.0, "pass", fontsize=5.8, color=CRITIC, ha="center")
+    ax.text((xs["critic"] + xs["report"]) / 2 + 0.6, y + h / 2 + 1.6, "pass", fontsize=5.8, color=CRITIC, ha="center")
 
     # Claim producers bracket.
     x0, x1 = xs["analyst"] - w / 2 - 0.6, xs["biology"] + w / 2 + 0.6
     ax.plot([x0, x0, x1, x1], [y - 6.2, y - 7.0, y - 7.0, y - 6.2], color=PRODUCER, lw=0.9)
-    ax.text((x0 + x1) / 2, y - 8.6, "claim producers (each sends its claims to Critic)", fontsize=5.8, color=PRODUCER, ha="center")
+    ax.text((x0 + x1) / 2, y - 8.6, "claim producers (Critic gates each one's confidence)", fontsize=5.8, color=PRODUCER, ha="center")
 
     # Vetoes return to the producing agent, at most twice per agent.
     for agent, rad in (("analyst", 0.42), ("spatial", 0.42), ("biology", 0.5)):
         arrow(ax, (xs["critic"] - 1.5, y + h / 2 + 0.6), (xs[agent], y + h / 2 + 0.4), color=CRITIC, rad=rad, lw=0.9)
-    ax.text(68, y + h / 2 + 8.6, "veto (confidence < 0.4): back to the producing agent, at most 2×",
+    ax.text(68, y + h / 2 + 8.6, "veto (any producer < 0.4): back to the first such producer, downstream recomputed; at most 2×",
             fontsize=5.8, color=CRITIC, ha="center")
 
     # Escalation and QC failure both end in human review.
     arrow(ax, (xs["critic"], y - h / 2 - 0.6), (61.6, 7.5), color=CRITIC, rad=-0.15,
-          label="escalate (< 0.15, or after 2 vetoes)", label_xy=(77, 10.2), label_color=CRITIC)
+          label="escalate (< 0.15, after 2 vetoes,\nor every claim withheld)", label_xy=(77, 10.2), label_color=CRITIC)
     arrow(ax, (xs["qc"], y - h / 2 - 0.3), (48.4, 5.5), color=LINE, rad=0.25,
           label="QC fail: no claims made", label_xy=(33.5, 9.6))
     # Expression-only runs skip Vision.
     arrow(ax, (xs["qc"] + 1.5, y + h / 2 + 0.3), (xs["analyst"] - 1.5, y + h / 2 + 0.3), color=LINE, rad=-0.35,
           dashed=True, label="expression only", label_xy=(xs["vision"], y + h / 2 + 4.7))
+    ax.text(100, 17.2, "failed null control →\nclaims withheld from report:\nno spatial structure: niches\nno expression structure: all",
+            fontsize=5.4, color=CRITIC, ha="right", va="top", linespacing=1.2)
     ax.text(100, 1.0, "dashed box = runs when its input or opt-in flag is present", fontsize=5.6, color=INK_2, ha="right")
 
 
@@ -126,7 +128,7 @@ def panel_b(ax):
     ax.text(50, 33.1, "Constitution (versioned design specification): permitted claims · confidence thresholds · "
             "evidence requirements · validation duties · ratified amendments", ha="center", va="center", fontsize=5.9)
 
-    box(ax, 10, 19, 13, 8, "Critic (pass)", "for every claim", edge=CRITIC, fill=CRITIC_FILL)
+    box(ax, 10, 19, 13, 8, "Critic (pass)", "for every\nreported claim", edge=CRITIC, fill=CRITIC_FILL)
     box(ax, 32, 19, 20, 11, "Evidence bundle",
         "Grad-CAM++ map (image used)\nSHAP genes (classifier used)\nliterature ≥ 0.75 similarity,\nor explicit 'none retrieved'",
         size=6.8)

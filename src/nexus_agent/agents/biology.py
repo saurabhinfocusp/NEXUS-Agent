@@ -9,22 +9,24 @@ Analyst's expression clusters -- through the genes that mark each group:
   (`analysis/markers.py`), not the whole sample's most variable genes.
   Pathways are then tied to a place in the tissue ("niche 2: GABAergic
   synapse"), not to the sample as a whole.
-- **Background**: the genes the sample measured. Testing a targeted panel
-  against the whole genome reports the panel's design as biology
+- **Background**: the genes the sample measured, weighted by how likely a
+  gene detected that often is to be a marker at all. Testing a targeted
+  panel against the whole genome reports the panel's design as biology;
+  ignoring detection reports that markers are well-expressed genes
   (`analysis/enrichment.py`).
-- **Libraries**: species-aware -- Enrichr's KEGG/Reactome/MSigDB Hallmark
-  fetched once and tested locally (hypergeometric, BH FDR over all terms),
-  plus g:Profiler with the same custom background.
+- **Libraries**: species-aware -- Enrichr's KEGG, Reactome, MSigDB Hallmark,
+  GO Biological Process and WikiPathways, fetched once and tested locally
+  with one FDR over every term, library and group of the run. g:Profiler was
+  dropped: its service can't apply the detection weights, and it returned
+  ontology root terms ("REACTOME root term") as findings.
 - **Reported terms**: only FDR < 0.05.
 - **Confidence**: the mean bootstrap stability of the term's overlapping
   marker genes -- how reliably the evidence reproduces. It is not
   `1 - p`, which reads a non-significant FDR of 0.12 as "88% confident".
 
 STRING's public REST API is queried for protein-interaction network support
--- best-effort, like every network call here. Literature support reuses
-`xai/literature_rag.py::retrieve_citations`, folded into `reasoning`, since
-Critic's evidence-bundle generation attaches a citation artifact per claim
-independently (Art. VI §3).
+-- best-effort, like every network call here. Literature is
+Critic's job: it looks up every reported claim (Art. VI §3).
 
 Like Spatial, Biology *is* a biological-claim producer (Art. III §2), so its
 output routes through Critic.
@@ -32,6 +34,7 @@ output routes through Critic.
 
 from __future__ import annotations
 
+import numpy as np
 from pydantic import BaseModel, Field
 
 from nexus_agent.agents.common import build_envelope, resolve_stub_confidence
@@ -94,11 +97,14 @@ def _marker_groups(state: RunState, adata, tissue: str | None) -> tuple[dict[str
     spatial = latest_message_from(state, AgentName.SPATIAL)
     reasoning: list[str] = []
     if spatial is not None and spatial.payload.get("analysis", {}).get("niches"):
-        if spatial.payload["analysis"].get("spatially_structured") is False:
+        from nexus_agent.agents.common import niches_unsupported
+
+        unsupported = niches_unsupported(spatial.payload["analysis"])
+        if unsupported is not None:
             # Niches that failed the shuffled-coordinate control are withheld
             # from the report (agents/common.py::structure_withheld); pathways
             # are tested on expression clusters instead, which stay valid.
-            reasoning.append("niches failed the spatial-structure test; enrichment tested on expression clusters")
+            reasoning.append(f"{unsupported}; enrichment tested on expression clusters")
         else:
             niches = spatial.payload["analysis"]["niches"]
             return {n["niche"]: n.get("markers", []) for n in niches}, "spatial niches", []
@@ -125,108 +131,46 @@ def _term_confidence(overlap: list[str], markers: list[dict]) -> float:
 
 
 def _run_enrichr_local(
-    groups: dict[str, list[dict]], background: list[str], species: str
+    groups: dict[str, list[dict]], background: list[str], species: str, detection
 ) -> tuple[list[EnrichmentClaim], list[str], int]:
     """Returns `(claims, reasoning, number of libraries that loaded)`."""
     from nexus_agent.analysis import enrichment
     from nexus_agent.analysis.enrichment import CROSS_SPECIES_LIBRARIES, libraries_for
 
-    claims: list[EnrichmentClaim] = []
     reasoning: list[str] = []
-    loaded = 0
     organism = "Mouse" if species == "mouse" else "Human"
+    libraries = {}
     for library in libraries_for(species):
         try:
-            gene_sets = enrichment.fetch_library(library, organism)
+            libraries[library] = enrichment.fetch_library(library, organism)
         except Exception as exc:  # noqa: BLE001 -- network-dependent
             reasoning.append(f"Enrichr library {library} unavailable ({exc}); skipped")
-            continue
-        loaded += 1
-        n_terms = 0
-        for group, markers in groups.items():
-            query = [m["gene"] for m in markers]
-            for row in enrichment.over_representation(query, background, gene_sets):
-                if row["fdr"] >= ENRICHMENT_MAX_FDR:
-                    continue
-                n_terms += 1
-                claims.append(
-                    EnrichmentClaim(
-                        cell_id=f"{group}:{row['term']}",
-                        pathway=row["term"],
-                        gene_set=row["overlap"],
-                        p_value=min(1.0, row["p_value"]),
-                        fdr=row["fdr"],
-                        source_db=f"Enrichr:{library}",
-                        confidence=_term_confidence(row["overlap"], markers),
-                        group=group,
-                        odds_ratio=row["odds_ratio"],
-                    )
-                )
+    queries = {group: [m["gene"] for m in markers] for group, markers in groups.items()}
+    claims = [
+        EnrichmentClaim(
+            cell_id=f"{row['group']}:{row['term']}",
+            pathway=row["term"],
+            gene_set=row["overlap"],
+            p_value=row["p_value"],
+            fdr=row["fdr"],
+            source_db=f"Enrichr:{row['library']}",
+            confidence=_term_confidence(row["overlap"], groups[row["group"]]),
+            group=row["group"],
+            odds_ratio=row["odds_ratio"],
+        )
+        for row in enrichment.enrich_groups(queries, background, libraries, detection)
+        if row["fdr"] < ENRICHMENT_MAX_FDR
+    ]
+    for library in libraries:
         note = " (human gene sets matched by symbol)" if library in CROSS_SPECIES_LIBRARIES.get(species, set()) else ""
+        n_terms = sum(c.source_db == f"Enrichr:{library}" for c in claims)
+        reasoning.append(f"{library}{note}: {n_terms} term(s) across {len(groups)} group(s)")
+    if libraries:
         reasoning.append(
-            f"{library}{note}: {n_terms} term(s) at FDR < {ENRICHMENT_MAX_FDR} across {len(groups)} group(s), "
-            f"background = the measured genes each library annotates (of {len(background)} measured)"
+            f"terms kept at FDR < {ENRICHMENT_MAX_FDR}, corrected over all libraries and groups together; background "
+            f"= the measured genes each library annotates (of {len(background)}), weighted for detection bias"
         )
-    return claims, reasoning, loaded
-
-
-# Pathways and processes only. g:Profiler's default also searches TRANSFAC
-# motifs, miRTarBase, Human Protein Atlas tissue terms, CORUM and GO
-# cellular component; on real samples those came back as "Factor: E2F-4;
-# motif ...", "Seminal vesicle; glandular cells" (for breast tissue) and
-# "extracellular region" -- not findings about the niche's biology.
-GPROFILER_SOURCES = ["GO:BP", "KEGG", "REAC", "WP"]
-
-
-def _run_gprofiler(
-    groups: dict[str, list[dict]], background: list[str], species: str
-) -> tuple[list[EnrichmentClaim], list[str], bool]:
-    """g:Profiler with the measured genes as a custom background, all groups
-    in one multi-query call. Its p-values are already multiple-testing
-    corrected (g:SCS). Returns `(claims, reasoning, succeeded)`."""
-    from nexus_agent.analysis.species import GPROFILER_ORGANISM
-
-    claims: list[EnrichmentClaim] = []
-    if not groups:
-        return claims, [], False
-    try:
-        from gprofiler import GProfiler
-
-        client = GProfiler(return_dataframe=True)
-        results = client.profile(
-            organism=GPROFILER_ORGANISM.get(species, "hsapiens"),
-            query={g: [m["gene"] for m in ms] for g, ms in groups.items()},
-            background=list(background),
-            domain_scope="custom_annotated",
-            sources=GPROFILER_SOURCES,
-            user_threshold=ENRICHMENT_MAX_FDR,
-            no_evidences=False,
-        )
-        for _, row in results.iterrows():
-            p_value = float(row["p_value"])
-            if p_value >= ENRICHMENT_MAX_FDR:
-                continue
-            group = str(row["query"]) if "query" in row else next(iter(groups))
-            markers = groups.get(group, [])
-            if "intersections" in row and isinstance(row["intersections"], (list, tuple)):
-                overlap = [str(g) for g in row["intersections"]]
-            else:
-                overlap = [m["gene"] for m in markers]
-            claims.append(
-                EnrichmentClaim(
-                    cell_id=f"{group}:{row['native']}",
-                    pathway=str(row["name"]),
-                    gene_set=overlap,
-                    p_value=p_value,
-                    fdr=p_value,
-                    source_db=f"g:Profiler:{row['source']}" if "source" in row else "g:Profiler",
-                    confidence=_term_confidence(overlap, markers),
-                    group=group,
-                )
-            )
-        return claims, [f"g:Profiler (custom background): {len(claims)} term(s) at adjusted p < {ENRICHMENT_MAX_FDR}"], True
-    except Exception as exc:  # noqa: BLE001
-        return claims, [f"g:Profiler query failed/unavailable ({exc}); skipped"], False
+    return claims, reasoning, len(libraries)
 
 
 def _string_interaction_support(genes: list[str], species: str = "human") -> tuple[dict | None, str]:
@@ -255,28 +199,6 @@ def _string_interaction_support(genes: list[str], species: str = "human") -> tup
         return None, f"STRING REST API unavailable ({exc}); interaction-network support omitted"
 
 
-def _literature_support(pathways: list[str]) -> str:
-    """Reuses `xai/literature_rag.py::retrieve_citations` rather than
-    duplicating RAG logic -- folded into reasoning, since Critic's own
-    per-claim evidence-bundle generation already attaches a citation
-    artifact independently (Art. VI §3).
-    """
-    if not pathways:
-        return "no pathway/term to retrieve literature support for"
-
-    try:
-        from nexus_agent.shared.config import settings
-        from nexus_agent.xai.literature_rag import HashingLiteratureEmbedder, retrieve_citations
-
-        query_text = f"{pathways[0]} pathway in spatial biology"
-        result = retrieve_citations(settings.postgres_dsn, query_text, HashingLiteratureEmbedder())
-        if result.no_supporting_literature_retrieved:
-            return f"no supporting literature retrieved for {pathways[0]!r}"
-        return f"{len(result.citations)} literature citation(s) retrieved for {pathways[0]!r}"
-    except Exception as exc:  # noqa: BLE001
-        return f"literature retrieval unavailable ({exc})"
-
-
 def _run_enrichment(state: RunState, expression_uri: str) -> tuple[list[EnrichmentClaim], float, list[str], dict]:
     from nexus_agent.analysis.species import resolve_species
     from nexus_agent.analyst.ingestion import normalize
@@ -299,23 +221,23 @@ def _run_enrichment(state: RunState, expression_uri: str) -> tuple[list[Enrichme
     summary = {"species": species, "source": source, "background_size": len(background), "tested_groups": sorted(groups)}
 
     if not groups:
-        reasoning.append("no group had enough stable marker genes to test; falling back to a placeholder claim")
-        return [_stub_claim()], 0.1, reasoning, summary
+        # A negative result, not a failure: no claims, so nothing for Critic
+        # to gate (agents/critic.py::_review).
+        reasoning.append("no group had enough stable marker genes to test; no pathway claims")
+        return [], 0.5, reasoning, summary
 
-    enrichr_claims, enrichr_reasoning, libraries_loaded = _run_enrichr_local(groups, background, species)
-    gprofiler_claims, gprofiler_reasoning, gprofiler_ok = _run_gprofiler(groups, background, species)
+    detection = np.asarray((adata.X > 0).mean(axis=0)).ravel()
+    claims, enrichr_reasoning, libraries_loaded = _run_enrichr_local(groups, background, species, detection)
     reasoning.extend(enrichr_reasoning)
-    reasoning.extend(gprofiler_reasoning)
-    claims = sorted(enrichr_claims + gprofiler_claims, key=lambda c: (c.fdr if c.fdr is not None else c.p_value))
+    claims.sort(key=lambda c: c.fdr)
 
     string_genes = [m["gene"] for ms in groups.values() for m in ms[:5]]
     _string_support, string_reasoning = _string_interaction_support(string_genes, species)
     reasoning.append(string_reasoning)
-    reasoning.append(_literature_support([c.pathway for c in claims[:1]]))
 
     if claims:
         confidence = sum(c.confidence for c in claims) / len(claims)
-    elif libraries_loaded or gprofiler_ok:
+    elif libraries_loaded:
         # Tested properly and nothing was significant: a negative result,
         # not a failure. No claims; the message's confidence is how robust
         # the tested input was.

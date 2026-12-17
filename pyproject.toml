@@ -52,11 +52,10 @@ dependencies = [
     # -- scanpy (already required above) ships `read_10x_h5`/`read_10x_mtx`.
     "loompy>=3.0",
     # Biology (Enrichment) agent (Art. III §4): Enrichr/KEGG/Reactome/MSigDB
-    # via gseapy, g:Profiler via gprofiler-official. STRING's interaction
+    # via gseapy. STRING's interaction
     # network support uses a plain REST call (`requests`, already an
     # indirect dependency via other HTTP-using packages) -- no SDK needed.
     "gseapy>=1.1",
-    "gprofiler-official>=1.0",
     # OmiCLIP morphology encoder (Art. XII §2 as amended in v1.3): open_clip
     # builds its CoCa ViT-L/14; the pinned weights come from the Hugging Face
     # Hub (huggingface_hub is already a transitive dependency).

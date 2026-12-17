@@ -126,7 +126,7 @@ REGISTRY: dict[AgentName, AgentIdentity] = {
             send_to={A.CRITIC}, write={"history"}, claim=True,
             reads=("gene-set library catalog",),
             inputs={"expression"}, read_prefixes=(_CATALOG_PREFIX,),
-            grants=(("literature_chunks", "SELECT"),) + _CATALOG_GRANTS,
+            grants=_CATALOG_GRANTS,
         ),
         _identity(
             A.CRITIC, "Reviews every claim; the only agent that sets a verdict",

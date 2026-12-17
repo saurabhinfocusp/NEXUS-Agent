@@ -18,8 +18,9 @@ on it:
   (`analysis/communication.py`, network-dependent, best effort);
 - renders a niche/gene map to the object store (best effort).
 
-Per-cell claims (niche label, confidence = share of spatial neighbours in
-the same niche) stay the evidence unit; the niche-level results go in
+Per-cell claims (niche label, confidence = the calibrated chance that the
+niche call is right, from neighbour agreement, margin and niche stability:
+`analysis/spatial_domains.py::niche_confidence`) stay the evidence unit; the niche-level results go in
 `payload["analysis"]`, which `report/findings.py` builds the report around.
 
 Unlike QC, Spatial *is* a biological-claim producer (Art. III §2: a new
@@ -35,7 +36,7 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel, Field
 
-from nexus_agent.agents.common import build_envelope, resolve_stub_confidence
+from nexus_agent.agents.common import build_envelope, is_retry_after_veto, resolve_stub_confidence
 from nexus_agent.graph.state import RunState
 from nexus_agent.shared.schemas import AgentName
 from nexus_agent.shared.versioning import stamp
@@ -133,19 +134,15 @@ def _moran_candidate_genes(adata) -> list[str]:
 
 
 def _neighbor_agreement(adata, cluster_labels: np.ndarray) -> np.ndarray:
-    """Per-cell confidence in its niche label: the share of its spatial
-    k-NN neighbours assigned the same niche, Laplace-smoothed as
-    `(same + 1) / (neighbours + 2)` so a cell with few neighbours isn't
-    scored 0 or 1 on thin evidence. A niche is a *spatial* claim -- a cell
-    whose domain disagrees with everything around it is a weak member of
-    that niche, however cleanly it clustered. A cell with no neighbours
-    scores 0.5: unassessed, not confident.
-    """
-    adjacency = (adata.obsp["spatial_connectivities"] > 0).astype(np.float64).tocoo()
-    same = np.zeros(adata.n_obs)
-    np.add.at(same, adjacency.row, (cluster_labels[adjacency.row] == cluster_labels[adjacency.col]).astype(float))
-    total = np.asarray(adata.obsp["spatial_connectivities"].astype(bool).sum(axis=1)).ravel()
-    return (same + 1.0) / (total + 2.0)
+    """The share of each cell's spatial k-NN neighbours assigned the same
+    niche, Laplace-smoothed (`analysis/spatial_domains.py::
+    neighbour_agreement`). It was the per-cell confidence until it was
+    measured against published labels: it understated accuracy (Moffitt and
+    motor-cortex MERFISH niches 90%+ pure at 0.35-0.39). It is now one input
+    of the calibrated confidence."""
+    from nexus_agent.analysis.spatial_domains import neighbour_agreement
+
+    return neighbour_agreement(cluster_labels, adata.obsp["spatial_connectivities"])
 
 
 # Co-occurrence compares every pair of cells by distance; past this many
@@ -242,6 +239,7 @@ def _domain_summaries(
     adata,
     labels: np.ndarray,
     domains,
+    agreement_by_cell: np.ndarray,
     confidences: np.ndarray,
     zscore: np.ndarray | None,
     markers: dict[str, list[dict]],
@@ -280,7 +278,8 @@ def _domain_summaries(
             ]
             neighbours.sort(key=lambda n: -n["zscore"])
         stability = domains.domain_stability.get(d)
-        agreement = float(confidences[in_domain].mean())
+        agreement = float(agreement_by_cell[in_domain].mean())
+        calibrated = float(confidences[in_domain].mean())
         summaries.append(
             {
                 "niche": name,
@@ -294,9 +293,9 @@ def _domain_summaries(
                 "composition": composition,
                 "adjacent_niches": neighbours,
                 # A niche-level finding is as strong as the weaker of its two
-                # measured properties: reproducible (stability) and spatially
-                # contiguous (neighbour agreement).
-                "confidence": float(min(agreement, stability)) if stability is not None else agreement,
+                # measured properties: reproducible (stability) and its cells'
+                # calibrated chance of a right call.
+                "confidence": float(min(calibrated, stability)) if stability is not None else calibrated,
             }
         )
     return summaries
@@ -322,7 +321,19 @@ def _run_spatial_stats(state: RunState, expression_uri: str) -> tuple[list[Spati
             f"{adata.obs[section].nunique()} tissue sections (obs['{section}']): spatial graph built per section"
         )
 
-    domains = detect_domains(adata)
+    from nexus_agent.analysis.spatial_domains import (
+        COARSE_DOMAIN_RESOLUTION,
+        DOMAIN_RESOLUTION,
+        NICHE_CALIBRATION,
+        niche_confidence,
+    )
+
+    # Vetoed for niches that don't reproduce: claim fewer, larger ones.
+    coarse = is_retry_after_veto(state, AgentName.SPATIAL)
+    if coarse:
+        reasoning.append("retry after Critic's veto: niches recomputed at a coarser resolution")
+    domains = detect_domains(adata, resolution=COARSE_DOMAIN_RESOLUTION if coarse else DOMAIN_RESOLUTION)
+
     cluster_labels = domains.labels
     reasoning.extend(domains.reasoning)
     adata.obs["niche"] = pd.Categorical([f"niche_{label}" for label in cluster_labels])
@@ -406,14 +417,27 @@ def _run_spatial_stats(state: RunState, expression_uri: str) -> tuple[list[Spati
             logger.warning("ligand-receptor analysis failed", exc_info=True)
             reasoning.append(f"ligand-receptor analysis unavailable ({exc}); omitted")
 
-    confidences = _neighbor_agreement(adata, cluster_labels)
-    reasoning.append(
-        "per-claim confidence = Laplace-smoothed share of a cell's spatial neighbours in the same niche: "
-        f"mean {confidences.mean():.2f}, min {confidences.min():.2f}"
+    agreement = _neighbor_agreement(adata, cluster_labels)
+    confidences = niche_confidence(
+        agreement, domains.margins, cluster_labels, domains.domain_stability, NICHE_CALIBRATION
     )
+    if confidences is agreement:
+        reasoning.append(
+            "per-claim confidence = Laplace-smoothed share of a cell's spatial neighbours in the same niche: "
+            f"mean {confidences.mean():.2f}, min {confidences.min():.2f}"
+        )
+    else:
+        reasoning.append(
+            "per-claim confidence = calibrated chance the niche call is right (logistic model of neighbour "
+            "agreement, centroid margin and niche stability, fitted against published labels on the "
+            f"development split): mean {confidences.mean():.2f}, min {confidences.min():.2f}; neighbour "
+            f"agreement alone mean {agreement.mean():.2f}. It varies little between samples, so whether the "
+            "niches are spatial at all is decided by the shuffled-coordinate control, not by this confidence"
+        )
 
     summaries = _domain_summaries(
-        adata, cluster_labels, domains, confidences, zscore, markers, annotation, _cell_types_by_cell(state)
+        adata, cluster_labels, domains, agreement, confidences, zscore, markers, annotation,
+        _cell_types_by_cell(state),
     )
 
     map_uri = None
@@ -440,6 +464,7 @@ def _run_spatial_stats(state: RunState, expression_uri: str) -> tuple[list[Spati
         "stability_ari": domains.stability_ari,
         "coherence": domains.coherence,
         "shuffled_coherence": domains.shuffled_coherence,
+        "depth_matched_coherence": domains.depth_matched_coherence,
         "spatially_structured": domains.spatially_structured,
         "niches": summaries,
         "spatially_variable_genes": moran_top_genes,
@@ -448,9 +473,13 @@ def _run_spatial_stats(state: RunState, expression_uri: str) -> tuple[list[Spati
     }
 
     claims = []
-    for cell_name, niche, cell_confidence in zip(adata.obs_names, adata.obs["niche"], confidences):
+    margins = domains.margins if domains.margins is not None else np.full(adata.n_obs, np.nan)
+    for cell_name, niche, cell_confidence, cell_agreement, cell_margin in zip(
+        adata.obs_names, adata.obs["niche"], confidences, agreement, margins
+    ):
         supporting_stat: dict = {
-            "neighbor_agreement": float(cell_confidence),
+            "neighbor_agreement": float(cell_agreement),
+            "centroid_margin": None if np.isnan(cell_margin) else float(cell_margin),
             "nhood_enrichment_zscore": nhood_zscore_by_niche.get(str(niche)),
             "co_occurrence_computed": co_occurrence_computed,
         }
@@ -466,7 +495,15 @@ def _run_spatial_stats(state: RunState, expression_uri: str) -> tuple[list[Spati
             )
         )
 
-    return claims, float(confidences.mean()), reasoning, analysis
+    # What Critic gates. The calibrated per-cell confidence hardly varies and
+    # can't reach the veto line, so on its own it gates nothing; a niche is no
+    # surer than it is reproducible, as in each niche's own confidence.
+    stability = np.array([domains.domain_stability.get(int(d), 1.0) for d in cluster_labels])
+    confidence = float(np.minimum(confidences, stability).mean())
+    reasoning.append(
+        f"run confidence {confidence:.2f} = mean over cells of min(calibrated confidence, their niche's bootstrap stability)"
+    )
+    return claims, confidence, reasoning, analysis
 
 
 def spatial_node(state: RunState) -> dict:
