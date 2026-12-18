@@ -157,7 +157,9 @@ def latest_promoted_checkpoint_uri(dsn: str) -> str | None:
     """
     import psycopg
 
-    with psycopg.connect(dsn, autocommit=True) as conn:
+    from nexus_agent.shared import db as _db
+
+    with _db.connect(dsn, autocommit=True) as conn:
         row = conn.execute(
             """
             SELECT checkpoint_uri FROM finetune_runs

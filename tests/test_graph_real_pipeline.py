@@ -137,7 +137,7 @@ def _upload_spatially_resolved_expression(run_id: uuid.UUID) -> str:
     expression program, in two separate regions.
     """
     rng = np.random.default_rng(0)
-    n_per_region = 10
+    n_per_region = 60  # fewer form one community, and one niche is no niche
     population = np.array([0] * n_per_region + [1] * n_per_region)
     counts = rng.poisson(5, size=(2 * n_per_region, 20)).astype(np.float32)
     counts[population == 0, :10] += 60
@@ -155,7 +155,7 @@ def test_real_analyst_spatial_biology_chain_end_to_end():
     """Exercises Analyst -> Spatial -> Biology -> Critic end to end with
     both opt-in flags set (Art. III §4 specialist additions): real Squidpy
     niche/co-occurrence/Moran's I stats on Analyst's own spatial k-NN graph,
-    and real gseapy/g:Profiler/STRING enrichment calls (network-dependent,
+    and real gseapy/STRING enrichment calls (network-dependent,
     hence integration-only -- fast unit tests network-mock these instead,
     see tests/test_biology.py).
     """

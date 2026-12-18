@@ -57,7 +57,7 @@ def review(
     tissue: str | None,
     image_used: bool,
 ) -> dict:
-    from nexus_agent.analysis.annotation import UNASSIGNED, expected_types
+    from nexus_agent.analysis.annotation import UNASSIGNED, broad_class, expected_types
     from nexus_agent.analysis.enrichment import CROSS_SPECIES_LIBRARIES, libraries_for
 
     flags: list[dict] = []
@@ -95,7 +95,7 @@ def review(
     called_types.discard(None)
     called_types.discard(UNASSIGNED)
     if expected is not None:
-        unexpected = sorted(t for t in called_types if t not in expected)
+        unexpected = sorted(called_types - expected - {broad_class(t) for t in expected})
         if unexpected:
             flags.append(
                 _flag("warning", "cell types", f"called type(s) not expected in {tissue}: {', '.join(unexpected)}")
@@ -129,7 +129,7 @@ def review(
         # labels ("01 IT-ET Glut") never equal a marker type by name.
         if identity and identity != UNASSIGNED and composition and not annotation.get("reference"):
             dominant, share = max(composition.items(), key=lambda kv: kv[1])
-            if share >= DOMINANT_TYPE_SHARE and dominant != identity:
+            if share >= DOMINANT_TYPE_SHARE and dominant not in (identity, broad_class(identity)):
                 flags.append(
                     _flag(
                         "info",
@@ -144,7 +144,8 @@ def review(
                 "warning",
                 "niches",
                 f"niche coherence {spatial['coherence']:.2f} is not clearly above the "
-                f"{spatial['shuffled_coherence']:.2f} reached with shuffled coordinates: the niches are "
+                f"{max(spatial['shuffled_coherence'], spatial.get('depth_matched_coherence') or 0.0):.2f} reached with "
+                "coordinates shuffled, at random or among cells of similar depth: the niches are "
                 "expression groups, not demonstrated spatial domains.",
             )
         )
@@ -159,7 +160,13 @@ def review(
         limitations.append(
             "Image-expression fusion is experimental: the fusion network is untrained (fixed random "
             "weights), so its spatial domains mix the two modalities through an arbitrary projection, "
-            "and every Analyst claim is provisional (Art. V §1)."
+            "and every Analyst claim is provisional (Art. V §1). Expression-only runs are the recommended path."
+        )
+    elif fusion:
+        limitations.append(
+            "Image-expression fusion is experimental: the fusion network is trained, but has not been shown "
+            "to assign spatial domains better than expression alone, so every Analyst claim is provisional "
+            "(Art. V §1). Expression-only runs are the recommended path."
         )
     reference = annotation.get("reference") or {}
     if annotation.get("reference_error"):

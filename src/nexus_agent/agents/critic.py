@@ -21,20 +21,27 @@ import logging
 
 import numpy as np
 
-from nexus_agent.agents.common import build_envelope, evidence_claim_id, latest_message_from
+from nexus_agent.agents.common import (
+    CLAIM_CONFIDENCE_FLOOR,
+    build_envelope,
+    evidence_claim_id,
+    latest_message_from,
+    makes_claims,
+    structure_withheld,
+)
 from nexus_agent.graph.state import RunState
 from nexus_agent.shared.schemas import AgentName, Verdict
 from nexus_agent.shared.versioning import stamp
 
-VETO_CONFIDENCE_THRESHOLD = 0.4
+VETO_CONFIDENCE_THRESHOLD = CLAIM_CONFIDENCE_FLOOR
 ESCALATE_CONFIDENCE_THRESHOLD = 0.15
 
 # How many times Critic will veto the same agent within one run before
 # escalating to human review instead (Art. IV §3: re-routing is error
-# *recovery*, not an unbounded loop). Real-path specialists recompute a
-# deterministic result on retry, so without this cap a veto-band confidence
-# would bounce Critic <-> agent until LangGraph's recursion limit kills the
-# run with an opaque error. New engineering value, not an Article XII number.
+# *recovery*, not an unbounded loop). On the real path a vetoed agent retries
+# with a more cautious method (Analyst: broader cell classes; Spatial: coarser
+# niches), and a retry that changes nothing escalates at once
+# (`_retry_changed_nothing`). New engineering value, not an Article XII number.
 MAX_VETOES_PER_AGENT = 2
 
 # Agents whose output is a list of biological claims Critic must attach
@@ -95,10 +102,197 @@ def _shap_inputs(adata, projector, vision_cells: list[dict]):
                 out = np.concatenate([out, np.zeros((out.shape[0], 50 - out.shape[1]))], axis=1)
             return out
 
-    return expression_matrix, transform, index_by_cell
+    # A section-centred base (`GraphFusionTransformer.centre_per_section`)
+    # needs the whole section's mean input, since SHAP runs it per cell.
+    morphology = np.asarray([c["embedding_vector"] for c in vision_cells], dtype=np.float64)
+    section_mean = np.concatenate([morphology.mean(axis=0), transform(expression_matrix).mean(axis=0)])
+    return expression_matrix, transform, index_by_cell, section_mean
 
 
-def _generate_evidence_bundles(state: RunState) -> None:
+def _cell_patch(image: np.ndarray, cell: dict) -> np.ndarray:
+    from nexus_agent.vision.segmentation import crop_patch
+
+    xs = [p[0] for p in cell["mask_polygon"]]
+    ys = [p[1] for p in cell["mask_polygon"]]
+    return crop_patch(image, (int(min(ys)), int(min(xs)), int(max(ys)) + 1, int(max(xs)) + 1))
+
+
+def _batched_heatmaps(
+    produced, vision_cells_by_id, image, explain_embedder, morphology_version, text_latent_by_cell, run_id
+) -> dict[str, np.ndarray]:
+    """Grad-CAM++ for every Analyst claim with Vision evidence, in batches
+    (`xai/gradcam.py::*_batch` -- the same maps as one pass per cell, in a
+    fraction of the passes). A cell missing from the result had no map made;
+    the failure is logged, and coverage reports the artifact as absent."""
+    from nexus_agent.vision.omiclip import is_omiclip_version
+
+    cell_ids = list(
+        dict.fromkeys(
+            claim["cell_id"]
+            for agent, claim in produced
+            if agent == AgentName.ANALYST and claim["cell_id"] in vision_cells_by_id
+        )
+    )
+    if not cell_ids:
+        return {}
+    if image is None or explain_embedder is None:
+        logger.warning("heatmap inputs unavailable for run %s (see the earlier warning)", run_id)
+        return {}
+
+    from nexus_agent.xai.gradcam import grad_cam_plusplus_batch, grad_cam_plusplus_vit_batch
+
+    patches, kept = [], []
+    for cell_id in cell_ids:
+        try:
+            patches.append(_cell_patch(image, vision_cells_by_id[cell_id]))
+            kept.append(cell_id)
+        except Exception:
+            logger.warning("could not crop cell %s for its heatmap", cell_id, exc_info=True)
+    try:
+        if is_omiclip_version(morphology_version):
+            maps = grad_cam_plusplus_vit_batch(explain_embedder, patches, [text_latent_by_cell.get(c) for c in kept])
+        else:
+            maps = grad_cam_plusplus_batch(explain_embedder, patches)
+    except Exception:
+        logger.warning("batched Grad-CAM++ failed for run %s", run_id, exc_info=True)
+        return {}
+    return dict(zip(kept, maps))
+
+
+class _CatalogedCorpus:
+    """Which retrieved passages may serve as evidence (Constitution Art. X
+    §6): with the data catalog on, only passages in the pinned snapshot of
+    the literature corpus -- a passage added to `literature_chunks` after
+    the snapshot, or altered since, is dropped rather than cited."""
+
+    def __init__(self, hashes: frozenset[str] | None, snapshot: str | None, note: str | None = None):
+        self.hashes, self.snapshot, self.note = hashes, snapshot, note
+        self.dropped = 0
+
+    @classmethod
+    def load(cls) -> "_CatalogedCorpus":
+        from nexus_agent.data import catalog
+        from nexus_agent.xai.literature_rag import LITERATURE_CATALOG_NAME
+
+        try:
+            manifest = catalog.pinned(catalog.LITERATURE_CORPUS, LITERATURE_CATALOG_NAME)
+        except catalog.CatalogMissing as exc:
+            return cls(frozenset(), None, str(exc))  # required, and nothing catalogued: cite nothing
+        except Exception as exc:
+            logger.warning("could not load the catalogued literature corpus", exc_info=True)
+            return cls(frozenset(), None, f"corpus catalog unreadable ({type(exc).__name__})")
+        if manifest is None:
+            return cls(None, None)  # catalog off, or prefer with no snapshot: unchecked
+        return cls(frozenset(r["sha256"] for r in manifest), catalog.canonical_sha256(manifest))
+
+    def admits(self, text: str) -> bool:
+        if self.hashes is None:
+            return True
+        from nexus_agent.xai.literature_rag import passage_hash
+
+        return passage_hash(text) in self.hashes
+
+    def summary(self) -> dict | None:
+        if self.hashes is None:
+            return None
+        return {
+            "literature_corpus_snapshot": self.snapshot,
+            "uncatalogued_citations_dropped": self.dropped,
+            **({"note": self.note} if self.note else {}),
+        }
+
+
+class _Literature:
+    """Citations for one run's claims. Each distinct subject is looked up
+    once: per-cell claims share a handful of cell types and niches."""
+
+    def __init__(self, state: RunState):
+        from nexus_agent.shared.config import settings
+        from nexus_agent.xai.literature_rag import corpus_embedder
+
+        self.dsn = settings.postgres_dsn
+        self.corpus = _CatalogedCorpus.load()
+        self.embedder, self.n_passages, self.note = None, 0, None
+        self.results: dict = {}  # ClaimSubject -> list of citation dicts
+        self.failed = 0
+        try:
+            self.embedder, self.n_passages = corpus_embedder(self.dsn)
+            if self.embedder is None:
+                self.note = "The literature corpus is empty: no claim was checked against literature."
+        except Exception:
+            logger.warning("literature corpus unavailable", exc_info=True)
+            self.note = "The literature corpus could not be read: no claim was checked against literature."
+        # What each claim asks about, with the genes it rests on.
+        analyst = latest_message_from(state, AgentName.ANALYST)
+        self.genes_by_type: dict[str, set[str]] = {}
+        for c in ((analyst.payload.get("annotation") or {}).get("clusters") or []) if analyst else []:
+            self.genes_by_type.setdefault(c["cell_type"], set()).update(c.get("evidence_genes") or [])
+        spatial = latest_message_from(state, AgentName.SPATIAL)
+        niches = ((spatial.payload.get("analysis") or {}).get("niches") or []) if spatial else []
+        self.identity_by_niche = {n["niche"]: n.get("annotation") or {} for n in niches}
+
+    def subject(self, agent: AgentName, claim: dict):
+        """None when a claim names nothing the literature could be asked
+        about (an unnamed cell, a niche with no marker-based identity) or
+        rests on no genes (a label from a reference)."""
+        from nexus_agent.xai.literature_rag import ClaimSubject
+
+        if agent == AgentName.BIOLOGY:
+            kind, name, genes = "pathway", claim.get("pathway"), claim.get("gene_set") or []
+        elif agent == AgentName.SPATIAL:
+            identity = self.identity_by_niche.get(claim.get("niche_label"), {})
+            name = identity.get("cell_type")
+            kind, name, genes = "cell_type", None if name == "Unassigned" else name, identity.get("evidence_genes") or []
+        else:
+            name = claim.get("cell_type")
+            kind, genes = "cell_type", self.genes_by_type.get(name) or []
+        return ClaimSubject(kind=kind, name=name, genes=tuple(sorted(genes))) if name and genes else None
+
+    def for_claim(self, agent: AgentName, claim: dict) -> tuple[list[dict] | None, bool]:
+        """`(citations, whether the corpus was searched for this claim)`."""
+        if self.embedder is None:
+            return None, False
+        subject = self.subject(agent, claim)
+        if subject is None:
+            return None, True
+        if subject not in self.results:
+            from nexus_agent.xai.literature_rag import retrieve_support
+
+            try:
+                found = retrieve_support(self.dsn, subject, self.embedder).citations
+            except Exception:
+                logger.warning("literature retrieval failed for %s", subject.name, exc_info=True)
+                self.failed += 1
+                self.results[subject] = None
+            else:
+                kept = [c for c in found if self.corpus.admits(c.text)]
+                self.corpus.dropped += len(found) - len(kept)
+                # The quote stands in for the passage: the same abstract would
+                # otherwise be stored with every cell of a type.
+                self.results[subject] = [c.model_dump(mode="json", exclude={"text"}) for c in kept]
+        found = self.results[subject]
+        # Each claim keeps its best citation; the message keeps them all.
+        return found[:1] if found else None, found is not None
+
+    def summary(self) -> dict:
+        subjects = [
+            {"kind": s.kind, "name": s.name, "genes": list(s.genes), "citations": found}
+            for s, found in self.results.items() if found is not None
+        ]
+        if self.failed:
+            self.note = f"Literature retrieval failed for {self.failed} subject(s)."
+        return {
+            "catalog": self.corpus.summary(),
+            "literature": {
+                "n_passages": self.n_passages,
+                "embedding_model": self.embedder.model_version if self.embedder else None,
+                "subjects": subjects,
+                "note": self.note,
+            },
+        }
+
+
+def _generate_evidence_bundles(state: RunState, withheld: dict[str, str] | None = None) -> dict | None:
     """Real Art. VI §1 artifact generation: a Grad-CAM++ heatmap (when real
     Vision evidence exists for the cell), a SHAP gene-importance ranking
     (when real expression data AND a Phase 5 promoted classifier both
@@ -131,10 +325,11 @@ def _generate_evidence_bundles(state: RunState) -> None:
 
     from nexus_agent.shared.config import settings
     from nexus_agent.xai.claims_evidence import ClaimEvidenceBundle, store_evidence_bundles, with_heatmap
-    from nexus_agent.xai.literature_rag import HashingLiteratureEmbedder, retrieve_citations
 
     produced: list[tuple[AgentName, dict]] = []
     for agent in CLAIM_PRODUCERS:
+        if withheld and agent.value in withheld:
+            continue  # withheld claims never reach the report, so get no evidence
         message = latest_message_from(state, agent)
         if message is not None:
             produced.extend((agent, claim) for claim in message.payload.get("claims", []))
@@ -195,10 +390,7 @@ def _generate_evidence_bundles(state: RunState) -> None:
         logger.warning("could not load the promoted classifier for SHAP evidence", exc_info=True)
         classifier_head = None
 
-    literature_embedder = HashingLiteratureEmbedder()
-    # Per-cell claims share a handful of subjects (one per cell type or
-    # niche), so each distinct query is retrieved once, not once per cell.
-    citations_by_query: dict[str, object] = {}
+    literature = _Literature(state)
     bundles: list[ClaimEvidenceBundle] = []
 
     # Heatmaps explain the encoder that actually embedded the cells. For
@@ -227,6 +419,10 @@ def _generate_evidence_bundles(state: RunState) -> None:
         except Exception:
             logger.warning("could not prepare heatmap inputs for run %s", state["run_id"], exc_info=True)
 
+    heatmaps_by_cell = _batched_heatmaps(
+        produced, vision_cells_by_id, image, explain_embedder, morphology_version, text_latent_by_cell, state["run_id"]
+    )
+
     shap_inputs = None  # built on the first claim that needs SHAP, then reused
     for agent, claim in produced:
         raw_id = claim["cell_id"]
@@ -246,26 +442,10 @@ def _generate_evidence_bundles(state: RunState) -> None:
         # evidence was used").
         if cell is not None:
             artifacts_expected.append("heatmap")
-            try:
-                from nexus_agent.vision.segmentation import crop_patch
-                from nexus_agent.xai.gradcam import grad_cam_plusplus, grad_cam_plusplus_vit
-
-                if image is None or explain_embedder is None:
-                    raise RuntimeError("heatmap inputs unavailable (see the earlier warning)")
-                xs = [p[0] for p in cell["mask_polygon"]]
-                ys = [p[1] for p in cell["mask_polygon"]]
-                bbox = (int(min(ys)), int(min(xs)), int(max(ys)) + 1, int(max(xs)) + 1)
-                patch = crop_patch(image, bbox)
-                if is_omiclip_version(morphology_version):
-                    heatmap_array = grad_cam_plusplus_vit(
-                        explain_embedder, patch, text_latent_by_cell.get(raw_id)
-                    )
-                else:
-                    heatmap_array = grad_cam_plusplus(explain_embedder, patch)
+            heatmap_array = heatmaps_by_cell.get(raw_id)  # computed in batches above
+            if heatmap_array is not None:
                 artifacts_present.append("heatmap")
-            except Exception:
-                logger.warning("Grad-CAM++ heatmap failed for claim %s", claim_id, exc_info=True)
-                heatmap_array = None  # absent, honestly reflected in coverage
+            # else: absent (failure logged by _batched_heatmaps), honestly reflected in coverage
 
         # 2. SHAP gene importance -- only applicable when real expression
         # data AND a promoted classifier both exist (Art. VI §1(2): "where
@@ -277,7 +457,7 @@ def _generate_evidence_bundles(state: RunState) -> None:
 
                 if shap_inputs is None:
                     shap_inputs = _shap_inputs(adata, projector, vision_cells)
-                expression_matrix, _pca_transform, index_by_cell = shap_inputs
+                expression_matrix, _pca_transform, index_by_cell, section_mean = shap_inputs
                 target_expression = expression_matrix[index_by_cell[raw_id]]
 
                 shap_top_genes = shap_gene_importance(
@@ -288,37 +468,21 @@ def _generate_evidence_bundles(state: RunState) -> None:
                     target_expression,
                     list(adata.var_names),
                     _pca_transform,
+                    section_mean=section_mean if getattr(fusion_model, "centre_per_section", False) else None,
                 )
                 artifacts_present.append("shap")
             except Exception:
                 logger.warning("SHAP gene importance failed for claim %s", claim_id, exc_info=True)
                 shap_top_genes = None  # absent, honestly reflected in coverage
 
-        # 3. RAG literature citation -- always attempted; the "no supporting
-        # literature retrieved" flag (Art. VI §1(3)) is itself a valid,
-        # present artifact, not a failure -- only a hard error (e.g.
-        # Postgres unreachable) leaves this artifact genuinely absent.
+        # 3. Literature. "No supporting literature retrieved" (Art. VI
+        # §1(3)) is a valid, present artifact -- but only when there was a
+        # corpus to search; an empty or unreachable one leaves it absent.
         artifacts_expected.append("citation")
-        try:
-            claim_type = _claim_type_for(claim)
-            subject = (
-                claim.get("cell_type")
-                or claim.get("spatial_domain")
-                or claim.get("pathway")
-                or claim.get("niche_label")
-                or claim_type
-            )
-            query_text = f"{subject} in spatial biology"
-            result = citations_by_query.get(query_text)
-            if result is None:
-                result = retrieve_citations(settings.postgres_dsn, query_text, literature_embedder)
-                citations_by_query[query_text] = result
-            citations = [c.model_dump(mode="json") for c in result.citations] or None
-            no_literature_retrieved = result.no_supporting_literature_retrieved
+        citations, searched = literature.for_claim(agent, claim)
+        no_literature_retrieved = not citations
+        if searched:
             artifacts_present.append("citation")
-        except Exception:
-            logger.warning("literature retrieval failed for claim %s", claim_id, exc_info=True)
-            no_literature_retrieved = True  # honest fallback, but not counted as "present"
 
         bundle = ClaimEvidenceBundle(
             claim_id=claim_id,
@@ -348,6 +512,7 @@ def _generate_evidence_bundles(state: RunState) -> None:
             logger.warning(
                 "could not store evidence bundles %s..%s", chunk[0].claim_id, chunk[-1].claim_id, exc_info=True
             )
+    return literature.summary()
 
 
 def _plausibility_review(state: RunState) -> dict | None:
@@ -378,14 +543,88 @@ def _plausibility_review(state: RunState) -> dict | None:
 
 
 
-def critic_node(state: RunState) -> dict:
-    reviewed = state["history"][-1]  # the agent output under review
+def _review(state: RunState) -> tuple[Verdict, "object", list[str], dict, dict[str, str]]:
+    """`(verdict, reviewed message, reasoning, gated confidences, withheld)`.
+
+    Every claim producer that ran is gated on its own latest confidence, not
+    only the one that handed the run to Critic: with Spatial and Biology in
+    the plan the last message is Biology's, and gating only that let a
+    Spatial confidence of 0.22 through (whole-run null experiments,
+    `benchmark/comparison.py::make_null`). Producers whose claims a failed
+    null test withholds (`agents/common.py::structure_withheld`) are not
+    gated -- their claims are not reported -- and if every producer is
+    withheld there is nothing supported to report, so the run escalates.
+    Nor is a producer that claimed nothing (no cell named, no significant
+    pathway): a negative result is not a doubtful one. If no producer claimed
+    anything the run escalates too. The first producer in pipeline order that
+    falls in the veto band is the one vetoed, so everything downstream of it
+    is recomputed too.
+    """
+    producers = [(a, m) for a in CLAIM_PRODUCERS if (m := latest_message_from(state, a)) is not None]
+    withheld = structure_withheld(state)
+    reasoning = [f"withheld {agent}: {why}" for agent, why in withheld.items()]
     forced = state.get("force_verdict")
-    verdict = forced or _default_verdict(reviewed.confidence)
+    if forced:
+        return forced, state["history"][-1], [f"verdict forced to {forced.value} for testing (force_verdict override)"], {}, withheld
+    if not producers:  # e.g. a Vision-only plan: review the message that reached Critic
+        reviewed = state["history"][-1]
+        verdict = _default_verdict(reviewed.confidence)
+        return verdict, reviewed, [
+            f"reviewed {reviewed.from_agent.value} confidence {reviewed.confidence:.2f} vs. thresholds "
+            f"(escalate < {ESCALATE_CONFIDENCE_THRESHOLD}, veto < {VETO_CONFIDENCE_THRESHOLD}) -> {verdict.value}"
+        ], {}, withheld
+    gated = [(a, m) for a, m in producers if a.value not in withheld]
+    if not gated:
+        reasoning.append("every claim producer's output is withheld by a failed null test; nothing to report")
+        return Verdict.ESCALATE, producers[0][1], reasoning, {}, withheld
+    if state.get("expression_uri"):
+        silent = [a.value for a, m in gated if not makes_claims(m)]
+        if silent:
+            reasoning.append(f"not gated, no claims made: {', '.join(silent)}")
+        if len(silent) == len(gated):
+            reasoning.append("no claim producer found anything it could claim; nothing to report")
+            return Verdict.ESCALATE, gated[0][1], reasoning, {}, withheld
+        gated = [(a, m) for a, m in gated if a.value not in silent]
+    confidences = {a.value: round(float(m.confidence), 4) for a, m in gated}
+    verdicts = [(a, m, _default_verdict(m.confidence)) for a, m in gated]
+    for wanted in (Verdict.ESCALATE, Verdict.VETO):
+        hit = next(((a, m) for a, m, v in verdicts if v == wanted), None)
+        if hit is not None:
+            verdict, reviewed = wanted, hit[1]
+            break
+    else:
+        verdict, reviewed = Verdict.PASS, gated[-1][1]
+    reasoning.append(
+        "gated each producer's confidence ("
+        + ", ".join(f"{a} {c:.2f}" for a, c in confidences.items())
+        + f") vs. thresholds (escalate < {ESCALATE_CONFIDENCE_THRESHOLD}, veto < {VETO_CONFIDENCE_THRESHOLD}) "
+        f"-> {verdict.value}" + (f" on {reviewed.from_agent.value}" if verdict != Verdict.PASS else "")
+    )
+    return verdict, reviewed, reasoning, confidences, withheld
+
+
+def _retry_changed_nothing(state: RunState, reviewed) -> bool:
+    """On the real path, whether `reviewed` repeats the confidence its agent
+    was last vetoed for: the agent had no other method to fall back on, and
+    another retry would recompute the same answer."""
+    if not state.get("expression_uri"):
+        return False
+    vetoed = [
+        m for m in state["history"]
+        if m.from_agent == AgentName.CRITIC
+        and m.payload.get("verdict") == Verdict.VETO.value
+        and m.payload.get("reviewed_agent") == reviewed.from_agent.value
+    ]
+    return bool(vetoed) and abs(vetoed[-1].payload["reviewed_confidence"] - reviewed.confidence) < 1e-9
+
+
+def critic_node(state: RunState) -> dict:
+    forced = state.get("force_verdict")
+    verdict, reviewed, reasoning, gated, withheld = _review(state)
 
     prior_vetoes = sum(
         1
-        for m in state["history"][:-1]
+        for m in state["history"]
         if m.from_agent == AgentName.CRITIC
         and m.to_agent == reviewed.from_agent
         and m.payload.get("verdict") == Verdict.VETO.value
@@ -393,6 +632,17 @@ def critic_node(state: RunState) -> dict:
     veto_cap_hit = not forced and verdict == Verdict.VETO and prior_vetoes >= MAX_VETOES_PER_AGENT
     if veto_cap_hit:
         verdict = Verdict.ESCALATE
+        reasoning.append(
+            f"{reviewed.from_agent.value} was already vetoed {prior_vetoes} time(s) this run "
+            f"(cap: {MAX_VETOES_PER_AGENT}) and is still in the veto band; escalating to human "
+            "review instead of re-routing again (Art. IV §3)"
+        )
+    elif not forced and verdict == Verdict.VETO and _retry_changed_nothing(state, reviewed):
+        verdict = Verdict.ESCALATE
+        reasoning.append(
+            f"{reviewed.from_agent.value}'s retry gave the same confidence it was vetoed for; another would too, "
+            "so escalating to human review"
+        )
 
     to_agent = {
         Verdict.PASS: AgentName.REPORT,
@@ -400,26 +650,13 @@ def critic_node(state: RunState) -> dict:
         Verdict.ESCALATE: AgentName.HUMAN_REVIEW,
     }[verdict]
 
-    # Retained structured reasoning (Art. IV §2) -- persisted as part of the
-    # checkpointed MessageEnvelope, not just logged for debugging.
-    if forced:
-        reasoning = [f"verdict forced to {verdict.value} for testing (force_verdict override)"]
-    else:
-        reasoning = [
-            f"reviewed confidence {reviewed.confidence:.2f} vs. thresholds "
-            f"(escalate < {ESCALATE_CONFIDENCE_THRESHOLD}, veto < {VETO_CONFIDENCE_THRESHOLD}) -> {verdict.value}"
-        ]
-        if veto_cap_hit:
-            reasoning.append(
-                f"{reviewed.from_agent.value} was already vetoed {prior_vetoes} time(s) this run "
-                f"(cap: {MAX_VETOES_PER_AGENT}) and is still in the veto band; escalating to human "
-                "review instead of re-routing again (Art. IV §3)"
-            )
-
     payload = {
         "component_version": stamp(AgentName.CRITIC).model_dump(mode="json"),
         "verdict": verdict.value,
+        "reviewed_agent": reviewed.from_agent.value,
         "reviewed_confidence": reviewed.confidence,
+        "gated_confidences": gated,
+        "withheld": withheld,
         "reasoning": reasoning,
     }
     if verdict == Verdict.VETO:
@@ -430,7 +667,23 @@ def critic_node(state: RunState) -> dict:
         )
 
     if verdict == Verdict.PASS and reviewed.from_agent in CLAIM_PRODUCERS:
-        _generate_evidence_bundles(state)
+        evidence = _generate_evidence_bundles(state, withheld) or {}
+        literature = evidence.get("literature")
+        if literature is not None:
+            payload["literature"] = literature
+            cited = sum(bool(s["citations"]) for s in literature["subjects"])
+            reasoning.append(
+                literature["note"]
+                or f"literature: {cited} of {len(literature['subjects'])} distinct claims have a supporting passage"
+            )
+        catalog_check = evidence.get("catalog")
+        if catalog_check is not None:
+            payload["data_catalog"] = catalog_check
+            if catalog_check["uncatalogued_citations_dropped"]:
+                reasoning.append(
+                    f"{catalog_check['uncatalogued_citations_dropped']} retrieved citation(s) dropped: "
+                    "not in the catalogued literature corpus (Art. X §6)"
+                )
         plausibility = _plausibility_review(state)
         if plausibility is not None:
             payload["plausibility"] = plausibility

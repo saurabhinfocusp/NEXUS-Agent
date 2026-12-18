@@ -1,7 +1,7 @@
 """Unit-level tests for the Biology (Enrichment) agent (Art. III §4, Art. V
 §1) -- calls `biology_node` directly with a hand-built state, mirroring
 `test_critic.py`'s style. The real path's external calls (gseapy/Enrichr,
-g:Profiler, STRING's REST API, literature RAG) are all network-mocked here
+STRING's REST API) are all network-mocked here
 per the plan's test-plan note -- only an explicit integration test should
 hit the real services.
 """
@@ -78,7 +78,7 @@ GENE_SETS = {
 
 
 def _patch_network_backends(
-    monkeypatch, *, gene_sets=GENE_SETS, gprofiler_terms=None, string_ok=False, libraries_fail=False, gprofiler_fail=False
+    monkeypatch, *, gene_sets=GENE_SETS, string_ok=False, libraries_fail=False
 ):
     requested: list[tuple[str, str]] = []
 
@@ -89,32 +89,6 @@ def _patch_network_backends(
         return gene_sets
 
     monkeypatch.setattr("nexus_agent.analysis.enrichment.fetch_library", fake_fetch_library)
-
-    import gprofiler
-
-    class _FakeGProfiler:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def profile(self, **kwargs):
-            if gprofiler_fail:
-                raise RuntimeError("simulated g:Profiler outage")
-            assert kwargs["domain_scope"] == "custom_annotated"  # measured, annotated genes as background
-            assert set(kwargs["sources"]) == {"GO:BP", "KEGG", "REAC", "WP"}  # no motifs/tissue atlases/GO:CC
-            assert kwargs["background"]
-            terms = gprofiler_terms or []
-            return pd.DataFrame(
-                {
-                    "query": [t["query"] for t in terms],
-                    "native": [t["native"] for t in terms],
-                    "name": [t["name"] for t in terms],
-                    "p_value": [t["p"] for t in terms],
-                    "source": ["GO:BP" for _ in terms],
-                    "intersections": [t["genes"] for t in terms],
-                }
-            )
-
-    monkeypatch.setattr(gprofiler, "GProfiler", _FakeGProfiler)
 
     import requests
 
@@ -131,12 +105,6 @@ def _patch_network_backends(
 
     monkeypatch.setattr(requests, "post", fake_post)
 
-    monkeypatch.setattr(
-        "nexus_agent.xai.literature_rag.retrieve_citations",
-        lambda dsn, query, embedder: type(
-            "R", (), {"citations": [], "no_supporting_literature_retrieved": True}
-        )(),
-    )
     return requested
 
 
@@ -148,22 +116,15 @@ def _run(monkeypatch, adata=None, **state_overrides):
 
 
 def test_real_path_reports_only_significant_terms_tied_to_their_group(monkeypatch):
-    _patch_network_backends(
-        monkeypatch,
-        gprofiler_terms=[
-            {"query": "cluster_0", "native": "GO:1", "name": "Pathway B", "p": 0.01, "genes": ["GENE0", "GENE1"]},
-            {"query": "cluster_0", "native": "GO:2", "name": "Pathway C", "p": 0.2, "genes": ["GENE2"]},
-        ],
-        string_ok=True,
-    )
+    _patch_network_backends(monkeypatch, string_ok=True)
     envelope = _run(monkeypatch)
 
     claims = [EnrichmentClaim.model_validate(c) for c in envelope.payload["claims"]]
     from nexus_agent.agents.biology import ENRICHR_LIBRARIES
 
-    # Pathway A once per Enrichr library + Pathway B; Pathway C (p = 0.2) and
-    # Pathway Null (no overlap) are not reported.
-    assert {c.pathway for c in claims} == {"Pathway A", "Pathway B"}
+    # Pathway A once per Enrichr library; Pathway Null (no overlap) is not
+    # reported.
+    assert {c.pathway for c in claims} == {"Pathway A"}
     assert sum(c.pathway == "Pathway A" for c in claims) == len(ENRICHR_LIBRARIES)
     assert all(c.fdr is not None and c.fdr < 0.05 for c in claims)
     assert all(c.group is not None and c.group.startswith("cluster_") for c in claims)
@@ -195,13 +156,34 @@ def test_no_significant_term_is_a_negative_result_not_a_failure(monkeypatch):
 
 
 def test_falls_back_to_stub_claim_when_no_backend_is_reachable(monkeypatch):
-    _patch_network_backends(monkeypatch, libraries_fail=True, gprofiler_fail=True)
+    _patch_network_backends(monkeypatch, libraries_fail=True)
     envelope = _run(monkeypatch)
 
     claims = [EnrichmentClaim.model_validate(c) for c in envelope.payload["claims"]]
     assert len(claims) == 1 and claims[0].source_db == "stub"
     assert envelope.confidence == 0.1
     assert any("no enrichment backend was reachable" in line for line in envelope.payload["reasoning"])
+
+
+def test_a_library_that_fails_to_load_is_recorded_in_the_payload(monkeypatch):
+    """A skipped library changes which terms a run can report, so it must
+    be visible in the payload, not only in a reasoning line."""
+    _patch_network_backends(monkeypatch)
+    from nexus_agent.analysis import enrichment
+
+    working = enrichment.fetch_library
+
+    def one_fails(name, organism):
+        if name == "Reactome_2022":
+            raise FileNotFoundError("Enrichr.Reactome_2022.gmt.tmp")
+        return working(name, organism)
+
+    monkeypatch.setattr("nexus_agent.analysis.enrichment.fetch_library", one_fails)
+    envelope = _run(monkeypatch)
+
+    skipped = envelope.payload["analysis"]["libraries_skipped"]
+    assert list(skipped) == ["Reactome_2022"] and "FileNotFoundError" in skipped["Reactome_2022"]
+    assert not any(c["source_db"] == "Enrichr:Reactome_2022" for c in envelope.payload["claims"])
 
 
 def test_structureless_data_has_nothing_to_test(monkeypatch):
@@ -213,7 +195,9 @@ def test_structureless_data_has_nothing_to_test(monkeypatch):
         var=pd.DataFrame(index=[f"GENE{i}" for i in range(20)]),
     )
     envelope = _run(monkeypatch, adata=adata)
-    assert envelope.payload["claims"][0]["source_db"] == "stub"
+    # Nothing to test is a negative result, not a low-confidence claim.
+    assert envelope.payload["claims"] == []
+    assert envelope.confidence == 0.5
     assert any("enough stable marker genes" in line for line in envelope.payload["reasoning"])
 
 

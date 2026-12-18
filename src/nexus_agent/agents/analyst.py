@@ -26,7 +26,12 @@ import numpy as np
 import torch
 from pydantic import BaseModel, Field
 
-from nexus_agent.agents.common import build_envelope, resolve_stub_confidence
+from nexus_agent.agents.common import (
+    CLAIM_CONFIDENCE_FLOOR,
+    build_envelope,
+    is_retry_after_veto,
+    resolve_stub_confidence,
+)
 from nexus_agent.graph.state import RunState
 from nexus_agent.shared.schemas import AgentName, MessageEnvelope
 from nexus_agent.shared.versioning import stamp
@@ -137,6 +142,11 @@ class AnalystClaim(BaseModel):
     # the types making up >= 5% of the spot, largest first. `cell_type` is
     # then the spot's dominant type, not the identity of one cell.
     composition: dict[str, float] | None = None
+    # A call this cell's neighbours did not support well enough to report
+    # (below agents/common.py::CLAIM_CONFIDENCE_FLOOR), with its confidence.
+    # `cell_type` is then None: the cell is reported as unnamed.
+    withheld_call: str | None = None
+    withheld_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 def _stub_claim(*, provisional: bool) -> AnalystClaim:
@@ -224,6 +234,19 @@ def _annotate_with_reference(adata, reference_uri: str, label_key: str, spot_bas
     return claims, result.reasoning, {**fields, "reference": info}
 
 
+def _test_expression_structure(adata) -> None:
+    """Null control for every expression-derived claim
+    (`analysis/structure.py`), run on the counts before normalization and
+    kept in `adata.uns` for `_annotate_expression_only`. Critic withholds
+    the claims when it fails; if it cannot run, nothing is withheld."""
+    try:
+        from nexus_agent.analysis.structure import expression_structure
+
+        adata.uns["nexus_expression_structure"] = expression_structure(adata)
+    except Exception:  # noqa: BLE001 -- a guard, not a step the run depends on
+        logger.warning("expression-structure test failed", exc_info=True)
+
+
 def _annotate_expression_only(state: RunState, adata, expression_uri: str):
     """Expression-only cell typing: from a labelled reference when the goal
     gives one (`_annotate_with_reference`), else from canonical markers
@@ -245,6 +268,15 @@ def _annotate_expression_only(state: RunState, adata, expression_uri: str):
         "species": resolve_species(adata.var_names, species_override),
         "resolution": "spot" if spot_based else "cell",
     }
+    structure = adata.uns.get("nexus_expression_structure")
+    if structure is not None:
+        base["expression_structure"] = structure
+        if structure.get("structured") is False:
+            reasoning.append(
+                "no expression structure: leading principal component "
+                f"{structure['eigenvalue_ratio']:.2f}x the largest under per-gene permutation "
+                f"(p = {structure['p_value']:.2f}); expression-derived claims will be withheld"
+            )
     if reference_uri:
         try:
             claims, reference_reasoning, fields = _annotate_with_reference(adata, reference_uri, label_key, spot_based)
@@ -255,20 +287,53 @@ def _annotate_expression_only(state: RunState, adata, expression_uri: str):
             logger.warning("reference-based annotation with %s failed", reference_uri, exc_info=True)
             reasoning.append(f"reference-based annotation failed ({exc}); fell back to canonical markers")
             base["reference_error"] = str(exc)
+    # Vetoed for unsupported calls: claim less, rather than the same again.
+    broad = is_retry_after_veto(state, AgentName.ANALYST)
+    if broad:
+        reasoning.append("retry after Critic's veto: cell types backed off to broad classes")
     try:
-        cell_types, confidences, clusters, annotation_reasoning = annotate_cells(adata, tissue)
+        cell_types, confidences, clusters, annotation_reasoning = annotate_cells(adata, tissue, broad=broad)
         reasoning.extend(annotation_reasoning)
     except Exception as exc:  # noqa: BLE001 -- annotation is an addition; its failure leaves the old placeholder
         logger.warning("expression-only annotation failed", exc_info=True)
         reasoning.append(f"marker-based annotation failed ({exc}); cells left untyped")
         cell_types, confidences, clusters = [None] * adata.n_obs, np.full(adata.n_obs, 0.5), []
 
-    claims = [
-        AnalystClaim(cell_id=str(name), cell_type=cell_type, confidence=float(conf), provisional=True)
-        for name, cell_type, conf in zip(adata.obs_names, cell_types, confidences)
-    ]
-    annotation = {**base, "method": "marker over-representation on expression clusters", "clusters": clusters}
-    return claims, float(np.mean(confidences)), reasoning, annotation
+    claims = []
+    for name, cell_type, conf in zip(adata.obs_names, cell_types, confidences):
+        if cell_type is not None and conf < CLAIM_CONFIDENCE_FLOOR:
+            claims.append(
+                AnalystClaim(cell_id=str(name), confidence=UNASSESSED_CONFIDENCE, provisional=True,
+                             withheld_call=cell_type, withheld_confidence=float(conf))
+            )
+        else:
+            claims.append(AnalystClaim(cell_id=str(name), cell_type=cell_type, confidence=float(conf), provisional=True))
+    called = np.array([t is not None for t in cell_types], dtype=bool)
+    n_withheld = sum(c.withheld_call is not None for c in claims)
+    # What Critic gates: the mean over every call made, withheld ones
+    # included. Unnamed cells are not calls; averaging in their placeholder
+    # 0.5 hid runs whose calls were mostly unsupported.
+    confidence = float(np.mean(np.asarray(confidences)[called])) if called.any() else UNASSESSED_CONFIDENCE
+    if called.any():
+        reasoning.append(
+            f"{n_withheld}/{int(called.sum())} call(s) below confidence {CLAIM_CONFIDENCE_FLOOR} withheld and reported "
+            f"as unnamed; mean confidence of all calls {confidence:.2f}"
+        )
+    by_cluster = {c["cluster"]: c for c in clusters}
+    for c in clusters:
+        c["n_reported"] = 0
+    if clusters:
+        for cluster, claim in zip(adata.obs["nexus_annotation_cluster"], claims):
+            by_cluster[cluster]["n_reported"] += claim.cell_type is not None
+    annotation = {
+        **base,
+        "method": "marker over-representation on expression clusters",
+        "type_level": "broad class" if broad else "cell type",
+        "n_calls": int(called.sum()),
+        "n_calls_withheld": int(n_withheld),
+        "clusters": clusters,
+    }
+    return claims, confidence, reasoning, annotation
 
 
 def _ingest_and_fuse(state: RunState, expression_uri: str, vision_ran: bool):
@@ -276,13 +341,27 @@ def _ingest_and_fuse(state: RunState, expression_uri: str, vision_ran: bool):
     from nexus_agent.data.object_store import get_anndata
 
     adata = get_anndata(expression_uri)
+    if vision_ran:
+        # The fused path's claims are expression-derived too: the same null
+        # control, on counts before normalization.
+        _test_expression_structure(adata)
     normalize(adata)
 
     if not vision_ran:
         claims, confidence, reasoning, _annotation = _annotate_expression_only(state, adata, expression_uri)
         return claims, confidence, reasoning, [], None
 
-    vision_cells = _last_vision_message(state).payload["cells"]  # list[dict], VisionCellRecord.model_dump()
+    vision_payload = _last_vision_message(state).payload
+    vision_cells = vision_payload["cells"]  # list[dict], VisionCellRecord.model_dump()
+    spot_level = (vision_payload.get("resolution") or {}).get("mode") == "spots"
+    if spot_level:
+        # Spot-level Vision keyed each record by its spot's obs name
+        # (vision/spots.py): align on that, not on row order.
+        by_id = {cell["cell_id"]: cell for cell in vision_cells}
+        missing = [name for name in adata.obs_names if name not in by_id]
+        if missing:
+            raise ValueError(f"{len(missing)} spot(s) in {expression_uri!r} have no Vision patch (e.g. {missing[0]!r})")
+        vision_cells = [by_id[name] for name in adata.obs_names]
 
     if "spatial" not in adata.obsm:
         if len(vision_cells) != adata.n_obs:
@@ -320,6 +399,8 @@ def _ingest_and_fuse(state: RunState, expression_uri: str, vision_ran: bool):
     active = active_fusion_base(morphology_version)
     fusion_model, projector, fusion_space_id = active.model, active.projector, active.space_id
     base_reasoning = [f"fusion base: {active.base_id}; morphology encoder: {morphology_version}"]
+    if spot_level:
+        base_reasoning.append(f"morphology per Visium spot ({len(vision_cells)} spots), matched to expression by spot barcode")
     expression_features = None
     if projector is not None:
         coverage = projector.gene_coverage(adata.var_names)
@@ -331,6 +412,14 @@ def _ingest_and_fuse(state: RunState, expression_uri: str, vision_ran: bool):
     else:
         base_reasoning.append("untrained fixed-seed weights: the fused representation carries no learned biology")
     fusion_status = {"base_id": active.base_id, "space_id": fusion_space_id, "trained": active.trained}
+    structure = adata.uns.get("nexus_expression_structure")
+    if structure is not None:
+        fusion_status["expression_structure"] = structure  # moved to payload["annotation"] by analyst_node
+        if structure.get("structured") is False:
+            base_reasoning.append(
+                "expression-structure test failed: the leading principal component is no larger than after "
+                "permuting each gene across cells, so these claims are withheld"
+            )
     fused_records = fuse(vision_cells, adata, model=fusion_model, expression_features=expression_features)
 
     # Phase 5 (Art. XII §6): predict cell_type from the latest *promoted*
@@ -345,23 +434,27 @@ def _ingest_and_fuse(state: RunState, expression_uri: str, vision_ran: bool):
     )
     from nexus_agent.shared.config import settings as _settings
 
-    # Art. V §1 makes a claim final only once both modalities are *fused*.
-    # The fixed-seed base mixes them through random weights, which is not a
-    # fusion anyone has validated, so its claims stay provisional and the
-    # fused path is reported as experimental until a trained base is set.
-    provisional = not active.trained
+    # Art. V §1 makes a claim final only once both modalities are *fused*,
+    # and no fusion base has been validated as one. The fixed-seed base mixes
+    # them through random weights. Bases trained on HEST-1k beat the
+    # neighbour-average baseline on held-out reconstruction, but their
+    # spatial domains matched published labels no better than expression
+    # alone. So fused claims stay provisional whichever base is configured,
+    # and the fused path is reported as experimental.
+    provisional = True
     reasoning = [
         f"fused {len(fused_records)} cell(s) from Vision + expression data ({expression_uri})"
         + (
             " with an untrained fusion base: experimental, so every claim is provisional (Art. V §1)"
-            if provisional
-            else " (Art. V §1: not provisional)"
+            if not active.trained
+            else " with a trained fusion base that has not been shown to beat expression alone: "
+            "experimental, so every claim is provisional (Art. V §1)"
         ),
         *base_reasoning,
     ]
 
     fused_matrix = np.array([r.fused_embedding for r in fused_records], dtype=np.float64)
-    domains, domain_confidence, domain_reasoning = assign_domains(fused_matrix)
+    domains, domain_confidence, domain_reasoning = assign_domains(fused_matrix, adata.obsp["spatial_connectivities"])
     reasoning.extend(domain_reasoning)
 
     checkpoint_bytes = latest_promoted_checkpoint_bytes(_settings.postgres_dsn)
@@ -478,6 +571,7 @@ def analyst_node(state: RunState) -> dict:
         from nexus_agent.data.object_store import get_anndata
 
         adata = get_anndata(expression_uri)
+        _test_expression_structure(adata)  # on counts, before normalization
         normalize(adata)
         claims, confidence, reasoning, annotation = _annotate_expression_only(state, adata, expression_uri)
         provenance_records = []
@@ -485,6 +579,9 @@ def analyst_node(state: RunState) -> dict:
         claims, confidence, reasoning, provenance_records, fusion_status = _ingest_and_fuse(
             state, expression_uri, vision_ran
         )
+        if fusion_status and "expression_structure" in fusion_status:
+            # Where Critic and the report read it (agents/common.py::structure_withheld).
+            annotation = {"expression_structure": fusion_status.pop("expression_structure")}
     else:
         claims = [_stub_claim(provisional=not vision_ran)]
         confidence, reasoning = resolve_stub_confidence(state, AgentName.ANALYST, default=0.5, retry_confidence=0.6)

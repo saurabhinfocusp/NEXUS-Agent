@@ -26,10 +26,17 @@ from collections import Counter
 from nexus_agent.report.build import _TIER_LABELS, Report, _tier_for
 from nexus_agent.report.findings import (
     N_INTERACTIONS_SHOWN,
+    MARKER_FDR_NOTE,
     N_MARKERS_SHOWN,
     N_PATHWAYS_SHOWN,
+    LITERATURE_ABOUT,
     _reportable,
     cell_type_summary,
+    cited_subjects,
+    literature_summary,
+    reported_cells,
+    spatial_control_verdict,
+    withheld_calls_note,
     reference_type_table,
 )
 
@@ -99,11 +106,7 @@ def _summary(ctx: dict) -> list[str]:
         )
 
     if spatial.get("niches"):
-        verdict = {
-            True: "spatially coherent beyond a shuffled-coordinate control",
-            False: "NOT more coherent than with shuffled coordinates -- treat as expression groups",
-            None: "spatial control not available",
-        }[spatial.get("spatially_structured")]
+        verdict = spatial_control_verdict(spatial.get("spatially_structured"))
         out.append(
             f"- **Spatial niches:** {spatial['n_niches']} niches, bootstrap stability ARI "
             f"{_num(spatial.get('stability_ari'))}, neighbour coherence {_num(spatial.get('coherence'))} vs "
@@ -137,6 +140,18 @@ def _summary(ctx: dict) -> list[str]:
     return out + [""]
 
 
+def _withheld(ctx: dict) -> list[str]:
+    from nexus_agent.report.findings import _WITHHELD_WHAT
+
+    withheld = ctx.get("withheld") or {}
+    if not withheld:
+        return []
+    out = ["## Withheld by Critic: failed a null control", "",
+           "These results were computed but are not reported, because the data gave no evidence for them.", ""]
+    out += [f"- **{_md(_WITHHELD_WHAT.get(a, a))}** ({_md(a)}): {_md(why)}" for a, why in withheld.items()]
+    return out + [""]
+
+
 def _flags_and_limits(plausibility: dict) -> list[str]:
     out: list[str] = []
     flags = plausibility.get("flags", [])
@@ -147,6 +162,20 @@ def _flags_and_limits(plausibility: dict) -> list[str]:
     limits = plausibility.get("limitations", [])
     if limits:
         out += ["## Limitations of this run", ""] + [f"- {_md(x)}" for x in limits] + [""]
+    return out
+
+
+def _literature(literature: dict | None) -> list[str]:
+    if not literature:
+        return []
+    out = ["## Literature", "", _md(literature_summary(literature)), ""]
+    cited = cited_subjects(literature)
+    if cited:
+        out += [LITERATURE_ABOUT, ""]
+        for s in cited:
+            first = s["citations"][0]
+            out.append(f"- **{_md(s['name'])}**: \"{_md(first['quote'])}\" ({_md(first['citation'])})")
+        out.append("")
     return out
 
 
@@ -174,7 +203,7 @@ def _niche_section(niche: dict, ctx: dict) -> list[str]:
     if markers:
         out += [
             _table(
-                ["marker", "log2FC", "FDR", "stability"],
+                ["marker", "log2FC", "ranking FDR", "stability"],
                 [[_md(m["gene"]), f"{m['logfc']:.2f}", _sci(m["padj"]), _pct(m.get("stability"))] for m in markers],
             ),
             "",
@@ -214,7 +243,7 @@ def _niches(ctx: dict) -> list[str]:
         return []
     reportable = sorted((n for n in niches if _reportable(n, ctx["flagged_niches"])), key=lambda n: -n["confidence"])
     weak = [n for n in niches if not _reportable(n, ctx["flagged_niches"])]
-    out = ["## Niches", ""]
+    out = ["## Niches", "", f"*{_md(MARKER_FDR_NOTE)}*", ""]
     for n in reportable:
         out += _niche_section(n, ctx)
     if weak:
@@ -237,17 +266,18 @@ def _cell_types(annotation: dict) -> list[str]:
     for c in clusters:
         by_type.setdefault(c["cell_type"], []).append(c)
     rows = []
-    for cell_type, cs in sorted(by_type.items(), key=lambda kv: -sum(c["n_cells"] for c in kv[1])):
+    for cell_type, cs in sorted(by_type.items(), key=lambda kv: -sum(reported_cells(c) for c in kv[1])):
         genes = sorted({g for c in cs for g in c.get("evidence_genes", [])})
         confidences = [c["confidence"] for c in cs if c.get("confidence") is not None]
         confidence = sum(confidences) / len(confidences) if confidences else None
         rows.append(
-            [_tiered(_md(cell_type), confidence), str(sum(c["n_cells"] for c in cs)), str(len(cs)),
+            [_tiered(_md(cell_type), confidence), str(sum(reported_cells(c) for c in cs)), str(len(cs)),
              _md(", ".join(genes[:10])), _pct(confidence)]
         )
     return [
         "## Cell types (expression-only, provisional)",
         "",
+        *([f"*{_md(note)}*", ""] if (note := withheld_calls_note(annotation)) else []),
         _table(["cell type", "cells", "clusters", "evidence genes", "confidence"], rows),
         "",
     ]
@@ -318,6 +348,8 @@ def render_report_markdown(
     (None when there are only per-claim results); `map_filename` and
     `tables` name the files written beside the `.md` that it links."""
     out = ["# NEXUS-Agent report", "", f"Run `{report.run_id}` · Task `{report.task_id}`", ""]
+    if ctx:
+        out += _withheld(ctx)
     if ctx and (ctx["spatial"] or ctx["annotation"] or ctx["biology_ran"]):
         out += _summary(ctx)
         out += _flags_and_limits(ctx["plausibility"])
@@ -334,6 +366,7 @@ def render_report_markdown(
             out += ["## Pathways by cluster", "", _table(["cluster", "pathway", "FDR", "genes", "confidence"], rows), ""]
         out += _cell_types(ctx["annotation"])
         out += _spatially_variable_genes(ctx["spatial"])
+        out += _literature(ctx.get("literature"))
     if tables:
         out += ["## Tables", ""] + [f"- [{name}]({name})" for name in tables] + [""]
     out += _claim_evidence(report)

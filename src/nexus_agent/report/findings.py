@@ -35,6 +35,15 @@ from collections import defaultdict
 from nexus_agent.report.build import _TIER_LABELS, _TIER_STYLES, _tier_for
 
 N_MARKERS_SHOWN = 10
+# Markers are tested between groups that were found from the same cells, so
+# their FDRs are smaller than a valid test would give
+# (scripts/eval_marker_selection.py: count splitting kept 22-73% of
+# significant genes on real data). Reports call it what it is.
+MARKER_FDR_NOTE = (
+    "Marker FDRs rank genes within a niche. The niches were found from the same cells, so these values "
+    "are smaller than a valid test would give and are not evidence on their own; stability is the share of "
+    "resamples in which a gene stays a marker."
+)
 N_PATHWAYS_SHOWN = 6
 N_INTERACTIONS_SHOWN = 6
 
@@ -105,6 +114,30 @@ _TYPING_METHOD_LABELS = {
     "reference label transfer": "reference label transfer",
     "reference deconvolution": "deconvolved from a reference",
 }
+
+
+def reported_cells(cluster: dict) -> int:
+    """Cells of an annotation cluster whose call is reported (calls below the
+    claim floor are withheld one by one); all of them when it has no call."""
+    if cluster["cell_type"] == "Unassigned":
+        return cluster["n_cells"]
+    return cluster.get("n_reported", cluster["n_cells"])
+
+
+def withheld_calls_note(annotation: dict) -> str:
+    n, total = annotation.get("n_calls_withheld") or 0, annotation.get("n_calls") or 0
+    note = f"{n} of {total} calls were too weakly supported to report and count as unassigned." if n else ""
+    if annotation.get("type_level") == "broad class":
+        note = ("Cell types could not be supported, so broad classes are reported. " + note).strip()
+    return note
+
+
+def spatial_control_verdict(structured: bool | None) -> str:
+    return {
+        True: "spatially coherent beyond shuffled-coordinate and depth-matched controls",
+        False: "NOT more coherent than shuffled coordinates or sequencing depth explain -- treat as expression groups",
+        None: "spatial control not available",
+    }[structured]
 
 
 def cell_type_summary(ctx: dict) -> tuple[str, list[tuple[str, float]], float]:
@@ -182,13 +215,9 @@ def _executive_summary(ctx: dict) -> str:
 
     if spatial.get("niches"):
         structured = spatial.get("spatially_structured")
-        verdict = {
-            True: "spatially coherent beyond a shuffled-coordinate control",
-            False: "NOT more coherent than with shuffled coordinates -- treat as expression groups",
-            None: "spatial control not available",
-        }[structured]
+        verdict = spatial_control_verdict(structured)
         lines.append(
-            f"<li><b>Spatial niches:</b> {spatial['n_niches']} niches (count chosen by silhouette), "
+            f"<li><b>Spatial niches:</b> {spatial['n_niches']} niches, "
             f"bootstrap stability ARI {_num(spatial.get('stability_ari'))}, neighbour coherence "
             f"{_num(spatial.get('coherence'))} vs {_num(spatial.get('shuffled_coherence'))} shuffled: {_e(verdict)}</li>"
         )
@@ -226,6 +255,22 @@ def _executive_summary(ctx: dict) -> str:
     return f'<section class="nx-summary"><h2>Summary</h2><ul>{"".join(lines)}</ul></section>'
 
 
+_WITHHELD_WHAT = {"analyst": "Cell types", "spatial": "Niches and cell-cell signalling", "biology": "Pathways"}
+
+
+def _withheld(ctx: dict) -> str:
+    items = "".join(
+        f"<li><b>{_e(_WITHHELD_WHAT.get(agent, agent))}</b> ({_e(agent)}): {_e(why)}</li>"
+        for agent, why in (ctx.get("withheld") or {}).items()
+    )
+    return (
+        '<section class="nx-flags"><h3>Withheld by Critic: failed a null control</h3>'
+        f"<p>These results were computed but are not reported, because the data gave no evidence for them.</p><ul>{items}</ul></section>"
+        if items
+        else ""
+    )
+
+
 def _flags_and_limits(plausibility: dict) -> str:
     out = ""
     flags = plausibility.get("flags", [])
@@ -241,6 +286,51 @@ def _flags_and_limits(plausibility: dict) -> str:
     return out
 
 
+LITERATURE_ABOUT = (
+    "A passage is cited when one of its sentences names the call and one of the genes the call rests on. "
+    "That shows the two are discussed together, not that the passage confirms the call in this sample."
+)
+N_CITED_SUBJECTS_SHOWN = 25
+
+
+def literature_summary(literature: dict) -> str:
+    """One line on how far literature backs the run, including when it
+    couldn't be checked."""
+    if literature.get("note") and not literature["subjects"]:
+        return literature["note"]
+    cited = {"cell_type": [0, 0], "pathway": [0, 0]}
+    for s in literature["subjects"]:
+        cited[s["kind"]][0] += bool(s["citations"])
+        cited[s["kind"]][1] += 1
+    parts = [
+        f"{n} of {total} {label} calls" for (n, total), label in zip(cited.values(), ("cell-type", "pathway")) if total
+    ]
+    found = " and ".join(parts) + " have a supporting passage" if parts else "No call could be looked up"
+    note = f" {literature['note']}" if literature.get("note") else ""
+    return f"{found} in a corpus of {literature['n_passages']:,} passages.{note}"
+
+
+def cited_subjects(literature: dict) -> list[dict]:
+    """Subjects with a citation, cell types first, each once."""
+    best: dict[tuple[str, str], dict] = {}
+    for s in literature["subjects"]:
+        if s["citations"]:
+            best.setdefault((s["kind"], s["name"]), s)
+    return sorted(best.values(), key=lambda s: (s["kind"], -s["citations"][0]["similarity"]))[:N_CITED_SUBJECTS_SHOWN]
+
+
+def _literature(literature: dict | None) -> str:
+    if not literature:
+        return ""
+    items = "".join(
+        f"<li><b>{_e(s['name'])}</b>: <q>{_e(s['citations'][0]['quote'])}</q> "
+        f'<span class="nx-muted">{_e(s["citations"][0]["citation"])}</span></li>'
+        for s in cited_subjects(literature)
+    )
+    about = f"<p>{_e(LITERATURE_ABOUT)}</p><ul>{items}</ul>" if items else ""
+    return f"<section><h2>Literature</h2><p>{_e(literature_summary(literature))}</p>{about}</section>"
+
+
 def _niche_card(niche: dict, ctx: dict) -> str:
     tier = _tier_for(niche["confidence"])
     annotation = niche.get("annotation") or {}
@@ -249,7 +339,7 @@ def _niche_card(niche: dict, ctx: dict) -> str:
     if annotation.get("evidence_genes"):
         identity_text += (
             f' <span class="nx-muted">(markers {_e(", ".join(annotation["evidence_genes"]))}; '
-            f"FDR {_sci(annotation.get('fdr'))})</span>"
+            f"ranking FDR {_sci(annotation.get('fdr'))})</span>"
         )
     composition = niche.get("composition") or {}
     composition_text = ", ".join(f"{_e(k)} {v:.0%}" for k, v in composition.items()) or "n/a"
@@ -260,7 +350,7 @@ def _niche_card(niche: dict, ctx: dict) -> str:
         for m in niche.get("markers", [])[:N_MARKERS_SHOWN]
     )
     markers_html = (
-        f"<table><tr><th>marker</th><th>log2FC</th><th>FDR</th><th>stability</th></tr>{marker_rows}</table>"
+        f"<table><tr><th>marker</th><th>log2FC</th><th>ranking FDR</th><th>stability</th></tr>{marker_rows}</table>"
         if marker_rows
         else "<p>no significant markers</p>"
     )
@@ -318,20 +408,20 @@ def _cell_type_table(annotation: dict) -> str:
     for c in clusters:
         by_type[c["cell_type"]].append(c)
     rows = []
-    for cell_type, cs in sorted(by_type.items(), key=lambda kv: -sum(c["n_cells"] for c in kv[1])):
+    for cell_type, cs in sorted(by_type.items(), key=lambda kv: -sum(reported_cells(c) for c in kv[1])):
         genes = sorted({g for c in cs for g in c.get("evidence_genes", [])})
         confidences = [c["confidence"] for c in cs if c.get("confidence") is not None]
         confidence = sum(confidences) / len(confidences) if confidences else None
         style = _TIER_STYLES[_tier_for(confidence)] if confidence is not None else _TIER_STYLES["low"]
         rows.append(
-            f'<tr style="{style}"><td>{_e(cell_type)}</td><td>{sum(c["n_cells"] for c in cs)}</td><td>{len(cs)}</td>'
+            f'<tr style="{style}"><td>{_e(cell_type)}</td><td>{sum(reported_cells(c) for c in cs)}</td><td>{len(cs)}</td>'
             f"<td>{_e(', '.join(genes[:10]))}</td><td>{_pct(confidence)}</td></tr>"
         )
     return (
         "<section><h2>Cell types (expression-only, provisional)</h2>"
         '<p class="nx-muted">Expression clusters named after the canonical-marker score that clearly beats every other '
         "type and is backed by significant markers of the cluster; confidence = share of bootstrap resamples of the "
-        "cluster's cells that give the same call.</p>"
+        f"cluster's cells that give the same call. {_e(withheld_calls_note(annotation))}</p>"
         '<table class="nx-table"><tr><th>cell type</th><th>cells</th><th>clusters</th><th>evidence genes</th><th>confidence</th></tr>'
         + "".join(rows)
         + "</table></section>"
@@ -391,7 +481,8 @@ def export_tables(ctx: dict) -> dict[str, tuple[list[str], list[list]]]:
     ]
     tables = {
         "cells.csv": (["cell_id", "cell_type", "cell_type_confidence", "niche", "niche_confidence"], cell_rows),
-        "markers.csv": (["group", "gene", "log2fc", "fdr", "stability"], marker_rows),
+        # "ranking_fdr": computed on the groups it describes (MARKER_FDR_NOTE).
+        "markers.csv": (["group", "gene", "log2fc", "ranking_fdr", "stability"], marker_rows),
         "pathways.csv": (["group", "pathway", "library", "p_value", "fdr", "odds_ratio", "genes", "confidence"], pathway_rows),
         "interactions.csv": (["source_niche", "target_niche", "ligand", "receptor", "mean", "fdr"], interaction_rows),
     }
@@ -411,6 +502,7 @@ def findings_context(
     spatial_payload: dict | None,
     biology_payload: dict | None,
     critic_payload: dict | None,
+    withheld: dict[str, str] | None = None,
 ) -> dict:
     biology_claims = [
         c for c in (biology_payload or {}).get("claims", []) if c.get("source_db") and c.get("source_db") != "stub"
@@ -431,7 +523,11 @@ def findings_context(
         "biology_ran": biology_payload is not None and "analysis" in biology_payload,
         "pathways_by_group": dict(pathways_by_group),
         "plausibility": plausibility,
+        "literature": (critic_payload or {}).get("literature"),
         "flagged_niches": flagged,
+        # {agent: reason}: claims a failed null test kept out of the report
+        # (agents/common.py::structure_withheld); their payloads arrive as None.
+        "withheld": dict(withheld or {}),
     }
 
 
@@ -439,8 +535,8 @@ def render_findings_html(ctx: dict, *, map_png: bytes | None = None) -> str:
     """Everything above the per-claim details; "" when there is nothing
     beyond per-claim output to show (e.g. the image-fusion path today)."""
     if not (ctx["spatial"] or ctx["annotation"] or ctx["biology_ran"]):
-        return ""
-    parts = [_STYLE, _executive_summary(ctx), _flags_and_limits(ctx["plausibility"])]
+        return f"{_STYLE}{_withheld(ctx)}" if ctx.get("withheld") else ""
+    parts = [_STYLE, _executive_summary(ctx), _withheld(ctx), _flags_and_limits(ctx["plausibility"])]
     if map_png:
         data = base64.b64encode(map_png).decode()
         parts.append(f'<section><h2>Spatial map</h2><img class="nx-map" alt="spatial domains" src="data:image/png;base64,{data}"></section>')
@@ -448,7 +544,7 @@ def render_findings_html(ctx: dict, *, map_png: bytes | None = None) -> str:
     if niches:
         reportable = [n for n in niches if _reportable(n, ctx["flagged_niches"])]
         weak = [n for n in niches if not _reportable(n, ctx["flagged_niches"])]
-        parts.append("<section><h2>Niches</h2>" + "".join(_niche_card(n, ctx) for n in sorted(reportable, key=lambda n: -n["confidence"])))
+        parts.append(f"<section><h2>Niches</h2><p class=\"nx-muted\">{_e(MARKER_FDR_NOTE)}</p>" + "".join(_niche_card(n, ctx) for n in sorted(reportable, key=lambda n: -n["confidence"])))
         if weak:
             parts.append(
                 "<details><summary>Niches not reported as findings (too small or unstable)</summary>"
@@ -469,5 +565,6 @@ def render_findings_html(ctx: dict, *, map_png: bytes | None = None) -> str:
         )
     parts.append(_cell_type_table(ctx["annotation"]))
     parts.append(_svg_table(ctx["spatial"]))
+    parts.append(_literature(ctx.get("literature")))
     parts.append(_exports(ctx))
     return "\n".join(p for p in parts if p)

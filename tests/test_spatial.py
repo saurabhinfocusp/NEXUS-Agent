@@ -236,7 +236,10 @@ def test_niche_analysis_reports_domains_markers_stability_and_controls(monkeypat
     assert analysis["map_uri"].startswith("s3://fake/spatial/")
     assert any(data.startswith(b"\x89PNG") for data in _no_object_store.values())
     assert any("ligand-receptor analysis unavailable" in line for line in envelope.payload["reasoning"])
-    assert envelope.confidence > 0.8
+    # Clean, contiguous niches sit at the top of the calibrated range, which
+    # ends near 0.73: on real data even such niches match published labels
+    # about that often (analysis/spatial_domains.py::NICHE_CALIBRATION).
+    assert envelope.confidence > 0.68
 
 
 def test_sections_are_analysed_separately(monkeypatch):
@@ -249,3 +252,31 @@ def test_sections_are_analysed_separately(monkeypatch):
     assert envelope.payload["analysis"]["n_sections"] == 2
     assert any("graph built per section" in line for line in envelope.payload["reasoning"])
     assert any("co_occurrence skipped" in line for line in envelope.payload["reasoning"])
+
+
+def test_spatial_retries_a_veto_with_coarser_niches_and_is_gated_on_their_stability(monkeypatch):
+    from nexus_agent.agents import spatial as module
+    from nexus_agent.analysis import spatial_domains
+
+    rng = np.random.default_rng(0)
+    x = rng.poisson(5, size=(120, 20)).astype(np.float32)
+    x[:60, :10] += 60
+    x[60:, 10:] += 60
+    adata = AnnData(X=x, obs=pd.DataFrame(index=[f"cell_{i}" for i in range(120)]))
+    adata.obsm["spatial"] = rng.random((120, 2)) * 10 + np.repeat([[0], [1000]], 60, axis=0)
+    monkeypatch.setattr("nexus_agent.data.object_store.get_anndata", lambda uri: adata.copy())
+    used = []
+    real = spatial_domains.detect_domains
+
+    def detect(adata, *, resolution, **kwargs):
+        used.append(resolution)
+        result = real(adata, resolution=resolution, **kwargs)
+        result.domain_stability = {d: 0.2 for d in result.domain_stability}
+        return result
+
+    monkeypatch.setattr(spatial_domains, "detect_domains", detect)
+    state = _base_state(expression_uri="s3://fake-bucket/expr.h5ad")
+    assert spatial_node(state)["history"][0].confidence == pytest.approx(0.2)
+    monkeypatch.setattr(module, "is_retry_after_veto", lambda state, agent: True)
+    spatial_node(state)
+    assert used == [spatial_domains.DOMAIN_RESOLUTION, spatial_domains.COARSE_DOMAIN_RESOLUTION]

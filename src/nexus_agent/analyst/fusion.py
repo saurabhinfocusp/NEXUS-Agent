@@ -45,19 +45,71 @@ class FusedCellRecord(BaseModel):
 
 
 class GraphFusionTransformer(nn.Module):
-    def __init__(self, morphology_dim: int = 1024, expression_pca_dim: int = 50) -> None:
+    """`centre_per_section`: subtract the section's mean node features
+    before the input projection, so the network sees each spot relative to
+    its own tissue section rather than to every section it was trained on
+    (stain, species and batch offsets drop out). A pretrained base records
+    whether it was trained this way (`analyst/pretrain.py`).
+
+    `input_mean`/`input_scale` (buffers, identity by default) standardize
+    each input feature after centring: OmiCLIP's unit-length latent varies
+    ~0.01 per dimension within a section, expression PCs ~0.5-2, so unscaled
+    the image barely reaches the network. `hidden_morphology`/
+    `hidden_expression` (learned) stand in for a modality hidden in
+    masked-reconstruction training, so a hidden value is not mistaken for
+    one at the section mean; nothing is hidden at inference."""
+
+    def __init__(self, morphology_dim: int = 1024, expression_pca_dim: int = 50, centre_per_section: bool = False) -> None:
         super().__init__()
+        self.centre_per_section = centre_per_section
+        self.morphology_dim = morphology_dim
+        width = morphology_dim + expression_pca_dim
+        # Zeros/ones: no RNG is drawn, so seeded initialization is unchanged.
+        self.register_buffer("input_mean", torch.zeros(width))
+        self.register_buffer("input_scale", torch.ones(width))
+        self.hidden_morphology = nn.Parameter(torch.zeros(morphology_dim))
+        self.hidden_expression = nn.Parameter(torch.zeros(expression_pca_dim))
         self.input_proj = nn.Linear(morphology_dim + expression_pca_dim, FUSED_DIM)
         layer = nn.TransformerEncoderLayer(d_model=FUSED_DIM, nhead=NUM_HEADS, batch_first=True)
         self.encoder = nn.TransformerEncoder(layer, num_layers=NUM_LAYERS)
 
-    def forward(self, node_features: torch.Tensor, adjacency: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        node_features: torch.Tensor,
+        adjacency: torch.Tensor,
+        section_mean: torch.Tensor | None = None,
+        hide_morphology: torch.Tensor | None = None,
+        hide_expression: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """`node_features`: (N, morphology_dim+expression_pca_dim).
         `adjacency`: (N, N) bool, True where an edge (or self-loop) exists.
         Returns (N, FUSED_DIM).
+
+        With `centre_per_section`, `section_mean` (the section's mean node
+        features) is subtracted first; it defaults to the mean over the N
+        nodes given, right when they are the whole section. A caller that
+        runs the network on part of a section -- SHAP, one cell at a time --
+        must pass it.
+
+        `hide_morphology`/`hide_expression`: (N,) bool, training only --
+        those nodes' modality is replaced by the learned hidden marker.
         """
+        if self.centre_per_section:
+            if section_mean is None:
+                if node_features.shape[0] < 2:
+                    raise ValueError("a section-centred fusion base needs the section's mean features for one node")
+                section_mean = node_features.mean(dim=0)
+            node_features = node_features - section_mean.to(node_features)
+        node_features = (node_features - self.input_mean) / self.input_scale
+        if hide_morphology is not None or hide_expression is not None:
+            morphology, expression = node_features[:, : self.morphology_dim], node_features[:, self.morphology_dim :]
+            if hide_morphology is not None:
+                morphology = torch.where(hide_morphology[:, None], self.hidden_morphology, morphology)
+            if hide_expression is not None:
+                expression = torch.where(hide_expression[:, None], self.hidden_expression, expression)
+            node_features = torch.cat([morphology, expression], dim=1)
         projected = self.input_proj(node_features).unsqueeze(0)  # (1, N, FUSED_DIM)
-        mask = torch.zeros(adjacency.shape, dtype=projected.dtype)
+        mask = torch.zeros(adjacency.shape, dtype=projected.dtype, device=projected.device)
         mask = mask.masked_fill(~adjacency, float("-inf"))
         fused = self.encoder(projected, mask=mask)
         return fused.squeeze(0)

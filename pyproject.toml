@@ -7,6 +7,7 @@ name = "nexus-agent"
 version = "0.1.0"
 description = "NEXUS-Agent: Next-Generation Explainable Unified Spatial-Agent"
 requires-python = ">=3.12"
+license = { text = "MIT" }
 dependencies = [
     "langgraph>=0.2",
     "langgraph-checkpoint-postgres>=2.0",
@@ -25,6 +26,9 @@ dependencies = [
     "cellpose>=4.0",
     "scanpy>=1.10",
     "squidpy>=1.6",
+    # Leiden communities (analysis/spatial_domains.py::leiden).
+    "igraph>=0.10",
+    "leidenalg>=0.10",
     "s3fs",
     "tifffile",
     # Phase 4 (Art. XII §5): Critic/XAI attribution stack.
@@ -49,11 +53,10 @@ dependencies = [
     # -- scanpy (already required above) ships `read_10x_h5`/`read_10x_mtx`.
     "loompy>=3.0",
     # Biology (Enrichment) agent (Art. III §4): Enrichr/KEGG/Reactome/MSigDB
-    # via gseapy, g:Profiler via gprofiler-official. STRING's interaction
+    # via gseapy. STRING's interaction
     # network support uses a plain REST call (`requests`, already an
     # indirect dependency via other HTTP-using packages) -- no SDK needed.
     "gseapy>=1.1",
-    "gprofiler-official>=1.0",
     # OmiCLIP morphology encoder (Art. XII §2 as amended in v1.3): open_clip
     # builds its CoCa ViT-L/14; the pinned weights come from the Hugging Face
     # Hub (huggingface_hub is already a transitive dependency).
@@ -63,6 +66,9 @@ dependencies = [
     # detection. Already a transitive dependency of scanpy; explicit since
     # it's imported directly.
     "networkx>=3.0",
+    # OIDC sign-in (iam/oidc.py): verifies identity-provider JWTs against
+    # the provider's published keys.
+    "PyJWT[crypto]>=2.8",
 ]
 
 [project.optional-dependencies]

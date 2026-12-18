@@ -17,7 +17,7 @@ Two further analyses are optional, and you decide whether the question calls for
 - Spatial analysis: neighbourhood enrichment between cell groups, spatial co-occurrence, and spatially \
 variable genes (Moran's I). Turn it on when the question is about how cells are arranged, which groups sit \
 next to each other, niches, or spatial gene-expression patterns.
-- Enrichment analysis: pathway and gene-set enrichment (Enrichr, g:Profiler) and protein-interaction support \
+- Enrichment analysis: pathway and gene-set enrichment (Enrichr) and protein-interaction support \
 (STRING) for the sample's most variable genes. Turn it on when the question is about pathways, biological \
 processes, or mechanisms. It queries external services, so leave it off when the question doesn't need it.
 

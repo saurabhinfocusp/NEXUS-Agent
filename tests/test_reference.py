@@ -11,6 +11,7 @@ import pytest
 from anndata import AnnData
 
 from nexus_agent.analysis.reference import (
+    check_reference,
     deconvolve,
     is_spot_based,
     shared_genes,
@@ -95,6 +96,31 @@ def test_label_transfer_refuses_a_reference_without_the_label_column_or_shared_g
     other.var_names = [f"Other{i}" for i in range(other.n_vars)]
     with pytest.raises(ValueError, match="share only 0 gene"):
         transfer_labels(other, reference, "cell_type")
+
+
+def test_check_reference_detects_the_label_column_and_explains_what_is_wrong():
+    _rng, _rates, genes, reference = _reference_and_genes()
+    query = reference[:50].copy()
+    summary = check_reference(query, reference)
+    assert summary["label_key"] == "cell_type"
+    assert summary["n_types"] == 3 and summary["shared_genes"] == len(genes)
+
+    # Not a default name: the only text column is used, a named one checked.
+    renamed = reference.copy()
+    renamed.obs = renamed.obs.rename(columns={"cell_type": "subtype_v2"})
+    assert check_reference(query, renamed)["label_key"] == "subtype_v2"
+    with pytest.raises(ValueError, match="no column 'cell_type'.*candidates: subtype_v2"):
+        check_reference(query, renamed, "cell_type")
+
+    # Two candidates and no default: ask which, naming both.
+    renamed.obs["region"] = np.where(np.arange(renamed.n_obs) % 2, "left", "right")
+    with pytest.raises(ValueError, match="name the reference's cell-type label column.*subtype_v2.*region"):
+        check_reference(query, renamed)
+
+    other = query.copy()
+    other.var_names = [f"Other{i}" for i in range(other.n_vars)]
+    with pytest.raises(ValueError, match="share only 0 gene"):
+        check_reference(other, reference)
 
 
 def test_deconvolution_recovers_spot_composition_far_better_than_one_label_per_spot():

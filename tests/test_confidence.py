@@ -168,3 +168,98 @@ def test_cell_confidence_is_the_mean_probability_inside_each_mask():
     confidences = cell_confidences(label_mask, probability)
 
     assert confidences == {"cell-1": pytest.approx(0.9), "cell-2": pytest.approx(0.6 * 8 / 9)}
+
+
+# --- Analyst: spatial domains with the spatial graph (Louvain) ----------------
+
+
+def _two_regions(separation: float, n_per_region: int = 60, dim: int = 8):
+    """Two side-by-side tissue regions, each with its own fused signature,
+    and their spatial k-NN graph."""
+    from sklearn.neighbors import kneighbors_graph
+
+    rng = np.random.default_rng(0)
+    coords = rng.random((2 * n_per_region, 2)) * [10.0, 10.0]
+    coords[n_per_region:, 0] += 10.0
+    fused = rng.normal(0.0, 1.0, size=(2 * n_per_region, dim))
+    fused[n_per_region:, 0] += separation
+    adjacency = kneighbors_graph(coords, n_neighbors=6, include_self=False)
+    return fused, adjacency.maximum(adjacency.T)
+
+
+def test_with_the_spatial_graph_domains_come_from_louvain_and_recover_the_regions():
+    fused, adjacency = _two_regions(separation=8.0)
+
+    labels, confidences, reasoning = assign_domains(fused, adjacency)
+
+    assert len(set(labels[:60])) == 1 and len(set(labels[60:])) == 1 and labels[0] != labels[-1]
+    assert confidences.mean() > 0.7
+    assert "Louvain" in reasoning[0] and "silhouette" in reasoning[0]
+
+
+def test_with_the_spatial_graph_confidence_drops_when_regions_overlap_and_is_deterministic():
+    fused, adjacency = _two_regions(separation=8.0)
+    weak, weak_adjacency = _two_regions(separation=1.0)
+
+    _, separated, _ = assign_domains(fused, adjacency)
+    weak_labels, overlapping, _ = assign_domains(weak, weak_adjacency)
+
+    assert overlapping.mean() < separated.mean() - 0.1
+    assert ((overlapping >= 0.0) & (overlapping <= 1.0)).all()
+    again = assign_domains(weak, weak_adjacency)
+    assert again[0] == weak_labels
+    np.testing.assert_array_equal(again[1], overlapping)
+
+
+
+# --- Spatial: calibrated niche confidence --------------------------------------
+
+
+def test_margin_is_high_at_a_domain_centre_and_near_zero_between_domains():
+    from nexus_agent.analysis.spatial_domains import cell_margins
+
+    features = np.array([[0.0, 0.0], [0.1, 0.0], [-0.1, 0.0], [10.0, 0.0], [10.1, 0.0], [5.0, 0.0]])
+    labels = np.array([0, 0, 0, 1, 1, 1])
+
+    margins = cell_margins(features, labels)
+
+    assert margins[0] > 0.9
+    # the cell at 5.0 is nearly equidistant from both centroids
+    assert abs(margins[5]) < 0.2
+    assert margins.min() == margins[5]
+
+
+def test_calibrated_niche_confidence_is_applied_only_at_its_own_spatial_weight():
+    from nexus_agent.analysis import spatial_domains as sd
+
+    agreement = np.array([0.2, 0.8])
+    margins = np.array([0.0, 0.9])
+    labels = np.array([0, 0])
+    stale = sd.NicheCalibration(
+        spatial_weight=sd.SPATIAL_WEIGHT + 0.5, intercept=0.0, agreement=1.0, margin=1.0, stability=0.0,
+        mean_stability=0.7, source="test",
+    )
+
+    assert sd.niche_confidence(agreement, margins, labels, {0: 0.9}, stale) is agreement
+    assert sd.niche_confidence(agreement, margins, labels, {0: 0.9}, None) is agreement
+    deployed = sd.niche_confidence(agreement, margins, labels, {0: 0.9}, sd.NICHE_CALIBRATION)
+    assert deployed[1] > deployed[0]
+
+
+def test_the_deployed_niche_calibration_cannot_fall_into_critics_veto_band():
+    # Documented consequence: Spatial's gate is the structure test, not its
+    # confidence (analysis/spatial_domains.py::NICHE_CALIBRATION).
+    from nexus_agent.agents.critic import VETO_CONFIDENCE_THRESHOLD
+    from nexus_agent.analysis import spatial_domains as sd
+
+    worst = sd.niche_confidence(np.array([1 / 8]), np.array([-1.0]), np.array([0]), {0: 0.0}, sd.NICHE_CALIBRATION)
+
+    assert worst[0] > VETO_CONFIDENCE_THRESHOLD
+
+
+def test_zero_spatial_weight_clusters_on_expression_alone():
+    from nexus_agent.analysis.spatial_domains import augmented_features
+
+    pcs = np.arange(6.0).reshape(3, 2)
+
+    assert augmented_features(pcs, None, spatial_weight=0.0) is pcs

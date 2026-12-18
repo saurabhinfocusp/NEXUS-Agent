@@ -28,7 +28,7 @@ first as a raw-data quality gate (Scanpy/scikit-image metrics), ahead of
 Vision/Analyst, and escalates straight to human review on failure rather
 than passing a claim through Critic. Spatial Transcriptomics and Biology
 are optional specialists that run after Analyst — spatial-neighborhood
-biology via Squidpy, and gene-set/pathway enrichment via gseapy/g:Profiler/
+biology via Squidpy, and gene-set/pathway enrichment via gseapy (Enrichr) and
 STRING — and, like Vision/Analyst, their claims are always reviewed by
 Critic before reaching the report. Critic generates that evidence for real
 (Grad-CAM++, SHAP, a pgvector-backed RAG literature layer) and persists it
@@ -127,7 +127,7 @@ python scripts/run_example.py dsb2018 --image-index 0
 # --spatial adds niches (spatial domains), their markers, stability,
 # neighbours, ligand-receptor signalling, Moran's I and a map;
 # --enrichment adds per-niche pathway enrichment (Enrichr libraries,
-# g:Profiler, STRING: needs network). ~3-4 min.
+# STRING: needs network). ~3-4 min.
 python scripts/run_example.py squidpy merfish --spatial --enrichment
 
 # --tissue picks the candidate cell types for annotation and turns on the
@@ -145,13 +145,17 @@ python scripts/run_example.py h5ad hest_data/st/TENX95.h5ad --spatial
 Expression data is randomly subsampled to `--max-cells` (default 2000;
 `0` keeps everything) to keep CPU run time to minutes.
 
-**Why real datasets run expression-only.** Analyst fuses an image with
-expression only when Vision's segmented cells *are* the expression rows,
-1:1. A public dataset's histology image and its spots never are: a Visium
-slide has thousands of nuclei against a few thousand 55 µm spots, and this
-pipeline does not register the two (Art. XII §1). So real image+expression
-pairs, the webapp included, stop with a cell-count/alignment error. Image-only runs
-(DSB2018) and expression-only runs (Squidpy, HEST `.h5ad`) both work.
+**Expression-only is the recommended path.** Analyst fuses an image with
+expression in two cases: Vision's segmented cells *are* the expression
+rows, 1:1, or a Visium-family `.h5ad` keeps Space Ranger's scale factors,
+so Vision embeds the image patch under each spot (`vision/spots.py`).
+Other image+expression pairs stop with a cell-count/alignment error: a
+slide has thousands of nuclei against a few thousand spots, and this
+pipeline does not register the two (Art. XII §1). Fused claims are
+experimental and always provisional: the default fusion network is
+untrained, and no pretrained base has been validated for deployment.
+Image-only runs (DSB2018) and expression-only runs (Squidpy, HEST
+`.h5ad`) both work.
 
 **What an expression-only report contains.** Expression-only runs no
 longer stop at per-cell placeholders:
@@ -230,24 +234,55 @@ instead of a plain browser tab:
   `Ctrl+Shift+P` → "Ports: Focus on Ports View"), click **Forward a
   Port**, enter `8420`, then click the 🌐 icon on that row to open it.
 
-A submitted run takes several minutes to reach `done` — real CellPose +
-OmiCLIP inference on CPU, not a hang — the page polls in the background so
-there's no need to keep it in the foreground. While a real run is in
+A run with an image takes several minutes to reach `done` — real CellPose +
+OmiCLIP inference on CPU, not a hang; an expression-only run of a few
+thousand cells takes seconds to a minute. The page polls in the background
+so there's no need to keep it in the foreground. While a real run is in
 progress, don't edit `.py` files under `--reload`: the reloader waits for
 the run to finish before restarting, and the server answers nothing
 (including that run's own status polling) until it does.
 
-The webapp needs an image *and* an expression file whose cells match 1:1
-(see [Example datasets](#example-datasets) for why). Public paired data
-such as a HEST-1k sample doesn't, so run real datasets with
+Only the expression data is required, and expression-only (no Vision,
+no fusion) is the recommended run. An image is used only when its segmented cells match the expression
+rows 1:1 (see [Example datasets](#example-datasets) for why); public paired
+data such as a HEST-1k sample doesn't, so run those with
 `scripts/run_example.py` instead.
+
+Large files are uploaded in 16 MB chunks, four at a time, each verified by
+its SHA-256 checksum. An interrupted upload resumes from the chunks still missing
+(submit the same files again, also after a reload), and a file the server
+already holds (a reference reused across runs) isn't sent again. An `.h5ad`
+is stored exactly as uploaded and inspected without loading its matrix.
+Partial uploads are kept in `UPLOAD_STAGING_DIR` for
+`UPLOAD_STAGING_MAX_AGE_HOURS`; with several webapp replicas, that
+directory must be shared. Over plain HTTP on an address other than
+localhost the browser has no WebCrypto, so the page falls back to a single
+request.
+
+An optional labelled reference (`.h5ad`/`.loom` with a cell-type column)
+types cells by label transfer, or deconvolves spot data into cell-type
+proportions, instead of using marker lists. Name its label column or leave
+it blank to detect it; the server checks the column and the shared genes
+before queueing, so a wrong reference fails at upload. A reference applies
+only to expression-only runs, and an upload with both is refused.
 
 The expression file isn't limited to `.h5ad`: `.loom`, a 10x Genomics
 `.h5` feature-barcode matrix, a zipped/tarred 10x mtx bundle, or
 `matrix.mtx` + `barcodes.tsv` + `features.tsv` (each optionally `.gz`)
 selected together in the browser with no zipping step (the file picker's
 multi-select) are all accepted and converted to the same `AnnData` shape
-(`webapp/uploads.py::read_expression_upload`). Either the image or a
+(`webapp/uploads.py::read_expression_upload`). A Bruker CosMx SMI export
+is read from its AtoMx flat files (`*_exprMat_file.csv`,
+`*_metadata_file.csv`, `*_fov_positions_file.csv`, gzipped or not),
+selected together or zipped (`data/cosmx.py::read_cosmx`): control probes
+are dropped from the matrix and kept as per-cell QC counts, and pixel
+coordinates are converted to microns. A 10x Genomics Xenium run is read
+from its output folder's `cell_feature_matrix.h5` + `cells.csv.gz` (or
+`cells.parquet`), and a Vizgen MERSCOPE export from `cell_by_gene.csv` +
+`cell_metadata.csv`, likewise selected together or zipped
+(`data/native_formats.py`). The matrix alone is refused for these
+platforms, since without the cell table its cells have no positions.
+Either the image or a
 single expression file can also be plain-gzipped on its own (e.g.
 `image.tiff.gz`, `expression.h5ad.gz`) -- it's decompressed automatically
 before the usual extension-based dispatch. Seurat/SingleCellExperiment
@@ -279,13 +314,12 @@ uvicorn nexus_agent.review.api:app --reload
 - `GET /metrics` — Prometheus exposition of veto rate, correction-rate
   trend, latency, and confidence distribution per agent (Art. XII §8).
 
-Citations won't surface in a report until the starter literature corpus is
-ingested once against a fresh database:
+Reports carry no citations until a literature corpus is built (the report
+says so). This samples NLM's PubMed baseline (about 20 minutes and 5 GB of
+downloads, deleted as they are read), embeds ~33,000 abstracts and loads them:
 
-```python
-from nexus_agent.xai.literature_rag import HashingLiteratureEmbedder, ingest_corpus
-from nexus_agent.shared.config import settings
-ingest_corpus(settings.postgres_dsn, HashingLiteratureEmbedder())
+```bash
+python scripts/build_literature_corpus.py --device cuda
 ```
 
 ## Running a task
@@ -430,8 +464,8 @@ data) proves the validation harness, though full Art. VIII multi-platform
 coverage remains open.
 
 Phase 4: real Grad-CAM++, SHAP, and a pgvector-backed RAG literature layer
-(against a small hand-authored starter corpus — not yet a real literature
-database) generate Art. VI evidence for every claim, stored independently
+(PubMed abstracts, built locally; a citation needs one sentence naming the
+call and a gene it rests on) generate Art. VI evidence for every claim, stored independently
 of a confidence-weighted rendered report; explainability coverage measured
 100% on a real end-to-end run. The ViT/attention-rollout path is wired but
 not functional against the real DINOv2 checkpoint (disclosed in
@@ -446,3 +480,7 @@ after a fine-tuning cycle, not just logged. See
 verification found and fixed (the fusion transformer's base needed a fixed
 seed to be reproducible across runs) and for the disclosed scope of the
 LoRA implementation itself.
+
+## Licence
+
+MIT; see [LICENSE](LICENSE). Copyright (c) 2026 Infocusp.

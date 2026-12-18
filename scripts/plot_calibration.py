@@ -51,7 +51,7 @@ def collect(data_dir: Path, seeds: list[int], max_cells: int) -> dict:
             spec = cmp.spec_for(name)
             adata = cmp._prepared(name, data_dir, max_cells, seed)
             truth = adata.obs[spec["label"]].astype(str).to_numpy()
-            label_map = cmp.TYPE_LABEL_MAPS.get(name) or {t: m for t in set(truth) if (m := cmp.allen_types(t))}
+            label_map = cmp.label_map_for(name, truth, spec["tissue"])
             types, confidences, clusters, _r = an.annotate_cells(adata, spec["tissue"])
             # The previous confidence: the cell's cluster's bootstrap share.
             cluster_of = _cluster_bootstrap(adata, clusters, types)

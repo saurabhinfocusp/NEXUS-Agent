@@ -34,9 +34,25 @@ def _fs() -> s3fs.S3FileSystem:
 
 
 def _uri_to_path(uri: str) -> str:
+    """The `bucket/key` path to read for `uri`. Every read goes through here,
+    which is where an agent's storage scope is enforced
+    (`governance/data_access.py`; a no-op outside an agent step)."""
     if not uri.startswith(S3_URI_PREFIX):
         raise ValueError(f"expected an s3:// URI, got {uri!r}")
+    from nexus_agent.governance.data_access import authorize_storage
+
+    authorize_storage(uri, "read")
     return uri[len(S3_URI_PREFIX) :]
+
+
+def _write_path(bucket: str, key: str) -> str:
+    """The `bucket/key` path to write; every write goes through here (the
+    write side of the same scope check)."""
+    from nexus_agent.governance.data_access import authorize_storage
+
+    path = f"{bucket}/{key}"
+    authorize_storage(path, "write")
+    return path
 
 
 def _path_to_uri(path: str) -> str:
@@ -53,8 +69,8 @@ def ensure_bucket(bucket: str | None = None) -> None:
 def put_array(key: str, array: np.ndarray, *, bucket: str | None = None) -> str:
     """Write `array` as .npy bytes under `bucket/key`, returning its s3:// URI."""
     bucket = bucket or settings.s3_bucket
+    path = _write_path(bucket, key)  # authorize before touching the store
     ensure_bucket(bucket)
-    path = f"{bucket}/{key}"
     buffer = io.BytesIO()
     np.save(buffer, array)
     with _fs().open(path, "wb") as f:
@@ -63,21 +79,23 @@ def put_array(key: str, array: np.ndarray, *, bucket: str | None = None) -> str:
 
 
 def get_array(uri: str) -> np.ndarray:
-    with _fs().open(_uri_to_path(uri), "rb") as f:
+    path = _uri_to_path(uri)  # authorize before touching the store
+    with _fs().open(path, "rb") as f:
         return np.load(f)
 
 
 def put_json(key: str, obj: Any, *, bucket: str | None = None) -> str:
     bucket = bucket or settings.s3_bucket
+    path = _write_path(bucket, key)  # authorize before touching the store
     ensure_bucket(bucket)
-    path = f"{bucket}/{key}"
     with _fs().open(path, "w") as f:
         json.dump(obj, f)
     return _path_to_uri(path)
 
 
 def get_json(uri: str) -> Any:
-    with _fs().open(_uri_to_path(uri), "r") as f:
+    path = _uri_to_path(uri)  # authorize before touching the store
+    with _fs().open(path, "r") as f:
         return json.load(f)
 
 
@@ -86,14 +104,37 @@ def put_anndata(key: str, adata: ad.AnnData, *, bucket: str | None = None) -> st
     under `bucket/key`, returning its s3:// URI.
     """
     bucket = bucket or settings.s3_bucket
+    path = _write_path(bucket, key)  # authorize before touching the store
     ensure_bucket(bucket)
-    path = f"{bucket}/{key}"
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_path = Path(tmp_dir) / "data.h5ad"
         adata.write_h5ad(tmp_path)
-        with _fs().open(path, "wb") as f:
-            f.write(tmp_path.read_bytes())
+        # Streamed from disk as a concurrent multipart upload: reading the
+        # file back into memory first doubled peak memory for large samples.
+        _fs().put_file(str(tmp_path), path)
     return _path_to_uri(path)
+
+
+def put_file(key: str, local_path: str | Path, *, bucket: str | None = None) -> str:
+    """Upload a local file as is under `bucket/key` (concurrent multipart
+    for large files, never loaded into memory), returning its s3:// URI."""
+    bucket = bucket or settings.s3_bucket
+    path = _write_path(bucket, key)  # authorize before touching the store
+    ensure_bucket(bucket)
+    _fs().put_file(str(local_path), path)
+    return _path_to_uri(path)
+
+
+def get_file(uri: str, local_path: str | Path) -> Path:
+    """Download an object to `local_path` (concurrent, streamed to disk)."""
+    path = _uri_to_path(uri)  # authorize before touching the store
+    _fs().get_file(path, str(local_path))
+    return Path(local_path)
+
+
+def exists(uri: str) -> bool:
+    path = _uri_to_path(uri)  # authorize before touching the store
+    return _fs().exists(path)
 
 
 def put_bytes(key: str, data: bytes, *, bucket: str | None = None) -> str:
@@ -102,22 +143,24 @@ def put_bytes(key: str, data: bytes, *, bucket: str | None = None) -> str:
     `torch.save`-serialized checkpoints (adapter + classifier state).
     """
     bucket = bucket or settings.s3_bucket
+    path = _write_path(bucket, key)  # authorize before touching the store
     ensure_bucket(bucket)
-    path = f"{bucket}/{key}"
     with _fs().open(path, "wb") as f:
         f.write(data)
     return _path_to_uri(path)
 
 
 def get_bytes(uri: str) -> bytes:
-    with _fs().open(_uri_to_path(uri), "rb") as f:
+    path = _uri_to_path(uri)  # authorize before touching the store
+    with _fs().open(path, "rb") as f:
         return f.read()
 
 
 def get_anndata(uri: str) -> ad.AnnData:
-    with _fs().open(_uri_to_path(uri), "rb") as f:
-        data = f.read()
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_path = Path(tmp_dir) / "data.h5ad"
-        tmp_path.write_bytes(data)
+        # Streamed to disk rather than read into memory and written out
+        # again: one copy of the file's bytes instead of two.
+        path = _uri_to_path(uri)  # authorize before touching the store
+        _fs().get_file(path, str(tmp_path))
         return ad.read_h5ad(tmp_path)

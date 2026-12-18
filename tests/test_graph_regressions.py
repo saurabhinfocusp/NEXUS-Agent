@@ -200,11 +200,14 @@ def test_critic_pass_on_biology_still_stores_evidence_for_analyst_and_spatial(mo
     monkeypatch.setattr("nexus_agent.learning.celltyping.latest_promoted_checkpoint_bytes", lambda dsn: None)
     queries = []
 
-    def _retrieve(dsn, query, embedder):
-        queries.append(query)
+    def _retrieve(dsn, subject, embedder):
+        queries.append(subject)
         return SimpleNamespace(citations=[], no_supporting_literature_retrieved=True)
 
-    monkeypatch.setattr("nexus_agent.xai.literature_rag.retrieve_citations", _retrieve)
+    monkeypatch.setattr("nexus_agent.xai.literature_rag.retrieve_support", _retrieve)
+    monkeypatch.setattr(
+        "nexus_agent.xai.literature_rag.corpus_embedder", lambda dsn: (SimpleNamespace(model_version="m"), 10)
+    )
     monkeypatch.setattr(
         "nexus_agent.xai.claims_evidence.store_evidence_bundles",
         lambda dsn, run_id, task_id, bundles: stored.extend(bundles),

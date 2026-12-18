@@ -13,6 +13,8 @@ from datetime import datetime
 from typing import Any
 
 import psycopg
+
+from nexus_agent.shared import db as _db
 from pydantic import BaseModel
 
 
@@ -37,7 +39,7 @@ def record_escalation(
     payload: dict[str, Any],
     confidence: float,
 ) -> int:
-    with psycopg.connect(dsn, autocommit=True) as conn:
+    with _db.connect(dsn, autocommit=True) as conn:
         row = conn.execute(
             """
             INSERT INTO escalation_queue
@@ -57,7 +59,7 @@ def record_escalation(
 
 
 def list_pending_escalations(dsn: str) -> list[EscalationRecord]:
-    with psycopg.connect(dsn, autocommit=True, row_factory=psycopg.rows.dict_row) as conn:
+    with _db.connect(dsn, autocommit=True, row_factory=psycopg.rows.dict_row) as conn:
         rows = conn.execute(
             "SELECT * FROM escalation_queue WHERE status = 'pending' ORDER BY created_at"
         ).fetchall()
@@ -65,7 +67,7 @@ def list_pending_escalations(dsn: str) -> list[EscalationRecord]:
 
 
 def resolve_escalation(dsn: str, escalation_id: int) -> None:
-    with psycopg.connect(dsn, autocommit=True) as conn:
+    with _db.connect(dsn, autocommit=True) as conn:
         conn.execute(
             "UPDATE escalation_queue SET status = 'resolved', resolved_at = now() WHERE id = %s",
             (escalation_id,),

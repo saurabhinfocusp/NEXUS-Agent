@@ -5,14 +5,14 @@ labels and against other methods:
 
 - **G. Label transfer within a dataset.** The labelled cells are split into
   a reference and a query by tissue section (Moffitt MERFISH: alternate
-  Bregma slices) or, for a single section, by the left and right halves.
+  Bregma slices) or, for a single section, by ten alternating bands along x.
   No platform shift, so this is the easy case.
 - **X. Label transfer across datasets.** Allen Brain Cell Atlas MERFISH
   (reference, subclass labels) onto Moffitt's hypothalamus MERFISH (query):
   a different lab, panel (94 shared genes) and taxonomy. Scored at the
   marker list's cell classes, the only vocabulary the two share.
 - **H. Deconvolution of pseudo-spots.** Visium-like spots (55 um across,
-  every 100 um) are laid over the query half of a single-cell MERFISH
+  every 100 um) are laid over the query bands of a single-cell MERFISH
   dataset and the counts of the cells inside summed, so each spot's true
   composition is known. Run as is, and with a simulated platform shift
   (every gene's capture rescaled by a log-normal factor, SD 0.7).
@@ -94,9 +94,18 @@ def _labelled(name: str, data_dir: Path):
     return adata
 
 
+SPLIT_BANDS = 10
+
+
 def split_reference_query(name: str, data_dir: Path):
     """`(reference, query)`: alternate tissue sections when the dataset has
-    several, else the left and right halves of the section."""
+    several, else alternate bands of the section along x.
+
+    Not left/right halves: in a sagittal brain section the posterior half
+    holds the whole cerebellum (60% of the Allen query, absent from the
+    anterior reference), which caps any method at 0.34; seqFISH's embryo
+    halves cap it at 0.76. Bands keep the two sets spatially disjoint with
+    a comparable cell-type mix."""
     spec = SPLITS[name]
     adata = _labelled(name, data_dir)
     if spec["section"]:
@@ -104,7 +113,8 @@ def split_reference_query(name: str, data_dir: Path):
         in_reference = adata.obs[spec["section"]].astype(float).isin(sections[::2]).to_numpy()
     else:
         x = np.asarray(adata.obsm["spatial"], float)[:, 0]
-        in_reference = x < np.median(x)
+        edges = np.quantile(x, np.linspace(0, 1, SPLIT_BANDS + 1)[1:-1])
+        in_reference = np.searchsorted(edges, x, side="right") % 2 == 0
     return adata[in_reference].copy(), adata[~in_reference].copy()
 
 
@@ -175,6 +185,12 @@ def _integer_counts(adata):
     return out
 
 
+# Lightning accelerator for the scvi-tools baselines: "auto" trains on a GPU
+# when one is visible, "cpu" forces CPU. Only these baselines use it; the
+# methods under test run on CPU either way.
+SCVI_ACCELERATOR = "auto"
+
+
 def _quiet_scvi():
     import scvi  # noqa: F401  -- imported for its side effect on logging config
 
@@ -201,9 +217,9 @@ def scanvi_transfer(query, reference, *, seed: int = 0) -> list[str]:
     both.obs["_scanvi_label"] = list(ref.obs["_label"]) + ["Unknown"] * qry.n_obs
     scvi.model.SCVI.setup_anndata(both, labels_key="_scanvi_label", batch_key="_dataset")
     vae = scvi.model.SCVI(both)
-    vae.train(max_epochs=50, accelerator="cpu", enable_progress_bar=False)
+    vae.train(max_epochs=50, accelerator=SCVI_ACCELERATOR, enable_progress_bar=False)
     model = scvi.model.SCANVI.from_scvi_model(vae, unlabeled_category="Unknown")
-    model.train(max_epochs=20, accelerator="cpu", enable_progress_bar=False)
+    model.train(max_epochs=20, accelerator=SCVI_ACCELERATOR, enable_progress_bar=False)
     return list(model.predict(both[both.obs["_dataset"] == "query"]))
 
 
@@ -389,10 +405,10 @@ def stereoscope_deconvolution(spots, reference, types: list[str], *, seed: int =
     ref.obs["_label"] = ref.obs["_label"].astype("category")
     RNAStereoscope.setup_anndata(ref, labels_key="_label")
     rna = RNAStereoscope(ref)
-    rna.train(max_epochs=100, accelerator="cpu", enable_progress_bar=False)
+    rna.train(max_epochs=100, accelerator=SCVI_ACCELERATOR, enable_progress_bar=False)
     SpatialStereoscope.setup_anndata(spt)
     model = SpatialStereoscope.from_rna_model(spt, rna)
-    model.train(max_epochs=1000, accelerator="cpu", enable_progress_bar=False)
+    model.train(max_epochs=1000, accelerator=SCVI_ACCELERATOR, enable_progress_bar=False)
     proportions = model.get_proportions()
     return proportions[types].to_numpy()
 

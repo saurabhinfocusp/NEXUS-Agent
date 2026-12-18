@@ -39,6 +39,7 @@ def shap_gene_importance(
     top_k: int = 15,
     n_background: int = 100,
     random_state: int = 0,
+    section_mean: np.ndarray | None = None,
 ) -> list[dict]:
     """SHAP gene-importance ranking for one cell's fused-representation
     classification, holding `morphology_embedding` fixed and varying only
@@ -68,6 +69,11 @@ def shap_gene_importance(
     attributions for a single, consistent target rather than each sample's
     own (possibly different) argmax.
 
+    `section_mean`: the section's mean fusion input (morphology then
+    projected expression), required by a section-centred fusion base
+    (`GraphFusionTransformer.centre_per_section`), since each call here
+    runs the network on one cell.
+
     Returns the top `top_k` genes (fewer if `len(gene_names) < top_k`) as
     `[{"gene": name, "shap_value": float}, ...]`, sorted by descending
     `abs(shap_value)`.
@@ -81,13 +87,15 @@ def shap_gene_importance(
 
     morphology_tensor = np.asarray(morphology_embedding, dtype=np.float64)
     adjacency = torch.ones((1, 1), dtype=torch.bool)
+    offset = None if section_mean is None else torch.tensor(np.asarray(section_mean), dtype=torch.float32)
 
     def _fused_logits(expression_row: np.ndarray) -> torch.Tensor:
         pca = pca_transform_fn(expression_row[None, :])[0]
         node_features = torch.tensor(
             np.concatenate([morphology_tensor, pca]), dtype=torch.float32
         ).unsqueeze(0)
-        fused = fusion_model(node_features, adjacency)  # (1, FUSED_DIM)
+        # (1, FUSED_DIM); the mean only when given, so a plain model still fits
+        fused = fusion_model(node_features, adjacency) if offset is None else fusion_model(node_features, adjacency, offset)
         return classifier_head(fused)  # (1, num_classes)
 
     with torch.inference_mode():

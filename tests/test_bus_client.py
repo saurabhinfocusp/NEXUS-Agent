@@ -17,7 +17,7 @@ class _StubRedis:
     def __init__(self):
         self.added: list[tuple[str, dict]] = []
 
-    def xadd(self, stream, fields):
+    def xadd(self, stream, fields, **kwargs):
         self.added.append((stream, fields))
         return f"stub-id-{len(self.added)}"
 
@@ -51,4 +51,33 @@ def test_invalid_message_is_rejected_not_forwarded():
     with pytest.raises(EnvelopeRejected):
         bus.publish("nexus.events", {"confidence": 1.5})  # missing required fields, bad confidence
 
+    assert stub.added == []
+
+
+def test_graph_mirrors_real_path_messages_onto_the_bus_when_enabled(monkeypatch):
+    from nexus_agent.graph import build
+    from nexus_agent.shared.config import settings
+
+    stub = _StubRedis()
+    monkeypatch.setattr(settings, "bus_publish_enabled", True)
+    monkeypatch.setattr(build, "_bus", MessageBus(client=stub, signing_secret="k"))
+    envelope = _valid_envelope()
+    node = build._with_message_logging(lambda state: {"history": [envelope]})
+
+    monkeypatch.setattr("psycopg.connect", lambda *a, **k: (_ for _ in ()).throw(OSError("no db")))
+    node({"run_id": envelope.run_id, "expression_uri": "s3://b/e.h5ad"})
+
+    (stream, fields), = stub.added
+    assert stream == settings.bus_stream and "sig" in fields
+
+
+def test_stub_path_never_publishes(monkeypatch):
+    from nexus_agent.graph import build
+    from nexus_agent.shared.config import settings
+
+    stub = _StubRedis()
+    monkeypatch.setattr(settings, "bus_publish_enabled", True)
+    monkeypatch.setattr(build, "_bus", MessageBus(client=stub))
+    envelope = _valid_envelope()
+    build._with_message_logging(lambda state: {"history": [envelope]})({"run_id": envelope.run_id})
     assert stub.added == []

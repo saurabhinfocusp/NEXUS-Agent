@@ -63,23 +63,70 @@ from nexus_agent.analysis.species import symbol_key
 _MARKERS_PATH = Path(__file__).parent / "cell_markers.json"
 ANNOTATION_MAX_FDR = 0.05
 MIN_MEASURED_MARKERS = 2
-MIN_GROUP_SCORE = 0.2
+# 0.2 until the development/held-out tuning (`scripts/tune_annotation.py`):
+# 0.1 named more cells at the same precision on the development half and
+# changed nothing measurable on the held-out half.
+MIN_GROUP_SCORE = 0.1
 MIN_MARGIN = 0.1
 MIN_EVIDENCE_GENES = 1
 N_BOOTSTRAP = 50
 UNASSIGNED = "Unassigned"
 
 
+# What a type is called when only its broad class can be supported
+# (`annotate_cells(broad=True)`, Analyst's retry after a veto). A type not
+# listed is already as broad as it gets.
+BROAD_CLASSES: dict[str, str] = {
+    cell_type: broad
+    for broad, types in {
+        "Neuron": ("Excitatory neuron", "Inhibitory neuron"),
+        "Glial cell": ("Astrocyte", "Oligodendrocyte", "Oligodendrocyte precursor", "Microglia"),
+        "Ventricular lining": ("Ependymal", "Choroid plexus"),
+        "Vascular cell": ("Endothelial", "Pericyte", "Smooth muscle"),
+        "Stromal cell": ("Fibroblast", "Adipocyte"),
+        "Lymphoid cell": ("T cell", "B cell", "NK cell", "Plasma cell"),
+        "Myeloid cell": ("Macrophage/monocyte", "Dendritic cell", "Mast cell", "Neutrophil"),
+        "Epithelial cell": ("Epithelial", "Basal keratinocyte", "Hepatocyte"),
+        "Kidney tubule cell": (
+            "Proximal tubule", "Loop of Henle", "Distal tubule", "Collecting duct principal", "Intercalated cell",
+        ),
+    }.items()
+    for cell_type in types
+}
+
+
+def broad_class(cell_type: str) -> str:
+    return BROAD_CLASSES.get(cell_type, cell_type)
+
+
+MARKER_CATALOG_NAME = "nexus/cell_markers"
+
+
 @lru_cache(maxsize=1)
-def _database() -> dict:
+def builtin_marker_database() -> dict:
+    """The marker database shipped with the code (`cell_markers.json`)."""
     return json.loads(_MARKERS_PATH.read_text())
+
+
+def _database() -> dict:
+    """The marker database: the pinned catalog snapshot when
+    `data_catalog_mode` provides one (`data/catalog.py`, recorded against
+    the run), else the built-in file."""
+    from nexus_agent.data import catalog
+
+    pinned = catalog.pinned(catalog.MARKER_SET, MARKER_CATALOG_NAME)
+    return pinned if pinned is not None else builtin_marker_database()
 
 
 def normalize_tissue(tissue: str | None) -> str | None:
     if not tissue:
         return None
     key = tissue.strip().lower()
-    aliases = {"hypothalamus": "brain", "cortex": "brain", "hippocampus": "brain", "cerebellum": "brain", "pbmc": "blood"}
+    aliases = {
+        "hypothalamus": "brain", "cortex": "brain", "hippocampus": "brain", "cerebellum": "brain",
+        "spinal cord": "brain", "brainstem": "brain", "midbrain": "brain", "thalamus": "brain", "striatum": "brain",
+        "olfactory bulb": "brain", "pbmc": "blood",
+    }
     return aliases.get(key, key)
 
 
@@ -92,11 +139,41 @@ def known_tissues() -> list[str]:
     return sorted(_database()["tissues"])
 
 
-def candidate_types(tissue: str | None) -> dict[str, list[str]]:
-    """`{cell_type or "type|subprogram": markers}` for the tissue (every type
-    when unknown). Use `parent_type` for the reported name."""
+# Compartments found in essentially every organ. A tissue the database does
+# not list (aorta, ovary, thymus, ...) is scored against these only:
+# offering every compartment let brain neurons, hepatocytes and kidney
+# tubule cells compete in an aorta, and most clusters then failed the
+# margin test (Slide-seqV2 aorta: 9% of beads named).
+GENERIC_COMPARTMENTS = ("epithelial", "vascular", "stromal", "immune")
+
+
+def candidate_compartments(tissue: str | None) -> list[str]:
+    """The compartments scored for `tissue`: its own list when the database
+    knows it, `GENERIC_COMPARTMENTS` when it is named but unknown, every
+    compartment when no tissue is given (nothing can be ruled out)."""
     db = _database()
-    compartments = db["tissues"].get(normalize_tissue(tissue) or "", list(db["compartments"]))
+    key = normalize_tissue(tissue)
+    if key in db["tissues"]:
+        return list(db["tissues"][key])
+    if key is None:
+        return list(db["compartments"])
+    return [c for c in GENERIC_COMPARTMENTS if c in db["compartments"]]
+
+
+def _tissue_note(tissue: str | None) -> str:
+    if not tissue:
+        return "tissue unspecified, all types"
+    if normalize_tissue(tissue) in _database()["tissues"]:
+        return f"tissue: {tissue}"
+    return (f"tissue '{tissue}' is not in the marker database, so only types common to all tissues "
+            f"({', '.join(candidate_compartments(tissue))}) were considered")
+
+
+def candidate_types(tissue: str | None) -> dict[str, list[str]]:
+    """`{cell_type or "type|subprogram": markers}` for the tissue
+    (`candidate_compartments`). Use `parent_type` for the reported name."""
+    db = _database()
+    compartments = candidate_compartments(tissue)
     out: dict[str, list[str]] = {}
     for compartment in compartments:
         out.update(db["compartments"][compartment])
@@ -241,10 +318,13 @@ ANNOTATION_CLUSTERING = "kmeans"
 ANNOTATION_RESOLUTION = 1.0
 
 
-def neighbourhood_agreement(adata, cell_types: list[str | None], tissue: str | None) -> np.ndarray:
+def neighbourhood_agreement(
+    adata, cell_types: list[str | None], tissue: str | None, *, broad: bool = False
+) -> np.ndarray:
     """Per named cell: share of its `CONFIDENCE_NEIGHBORS` nearest cells (in
     expression PC space, itself excluded) whose own highest-scoring type is
-    the type it was called. Unnamed cells get `UNASSESSED_CONFIDENCE`."""
+    the type it was called (with `broad`, in the class it was called).
+    Unnamed cells get `UNASSESSED_CONFIDENCE`."""
     from sklearn.neighbors import NearestNeighbors
 
     from nexus_agent.analysis.spatial_domains import _pcs
@@ -257,6 +337,8 @@ def neighbourhood_agreement(adata, cell_types: list[str | None], tissue: str | N
         return confidences
     entries = list(scores)
     own = np.array([parent_type(entries[j]) for j in np.vstack([scores[e] for e in entries]).argmax(axis=0)])
+    if broad:
+        own = np.array([broad_class(t) for t in own])
     k = min(CONFIDENCE_NEIGHBORS, n - 1)
     pcs = _pcs(adata)
     _dist, neighbours = NearestNeighbors(n_neighbors=k + 1).fit(pcs).kneighbors(pcs[named])
@@ -271,13 +353,20 @@ def annotation_cluster_count(n_cells: int) -> int:
     return max(MIN_ANNOTATION_CLUSTERS, min(MAX_ANNOTATION_CLUSTERS, k, n_cells // 3))
 
 
-def annotate_cells(adata, tissue: str | None) -> tuple[list[str | None], np.ndarray, list[dict], list[str]]:
+def annotate_cells(
+    adata, tissue: str | None, *, broad: bool = False
+) -> tuple[list[str | None], np.ndarray, list[dict], list[str]]:
     """Expression-only cell typing: over-cluster on expression PCs, find
     each cluster's markers (with bootstrap stability), name it from
     canonical marker scores (`annotate_groups`).
 
     Returns `(cell_types, confidences, clusters, reasoning)`; a cell's type
-    is None when its cluster stayed unassigned. Expects log-normalized
+    is None when its cluster stayed unassigned. With `broad`, each call is
+    reported as its broad class (`BROAD_CLASSES`): the same evidence asked to
+    support less. On labelled data it raised the accuracy of calls at or above
+    the claim floor from 0.91 to 0.94 on the CosMx lymph node and from 0.52 to
+    0.74 on the Slide-seqV2 mouse ovary, the two labelled sets whose calls
+    average below it. Adds `obs["nexus_annotation_cluster"]`. Expects log-normalized
     `adata.X`. Single-modality, so callers must mark the claims provisional
     (Art. V §1)."""
     from nexus_agent.analysis.markers import marker_stability, rank_markers
@@ -307,11 +396,16 @@ def annotate_cells(adata, tissue: str | None) -> tuple[list[str | None], np.ndar
     }
     calls = annotate_groups(work, "_cluster", markers, tissue)
 
+    adata.obs["nexus_annotation_cluster"] = work.obs["_cluster"].to_numpy()
     cell_types: list[str | None] = []
     for c in work.obs["_cluster"]:
         call = calls.get(c)
         cell_types.append(call["cell_type"] if call and call["cell_type"] != UNASSIGNED else None)
-    confidences = neighbourhood_agreement(adata, cell_types, tissue)
+    if broad:
+        cell_types = [t and broad_class(t) for t in cell_types]
+        for call in calls.values():
+            call["cell_type"] = broad_class(call["cell_type"])
+    confidences = neighbourhood_agreement(adata, cell_types, tissue, broad=broad)
 
     clusters = []
     for name in sorted(set(work.obs["_cluster"]), key=lambda s: int(s.split("_")[1])):
@@ -332,11 +426,12 @@ def annotate_cells(adata, tissue: str | None) -> tuple[list[str | None], np.ndar
     named = sum(1 for t in cell_types if t)
     reasoning = [
         f"expression-only annotation: KMeans into {k} clusters on expression PCs; each cluster named after the "
-        f"canonical-marker score (tissue: {tissue or 'unspecified, all types'}) that is >= {MIN_GROUP_SCORE} SD "
+        f"canonical-marker score ({_tissue_note(tissue)}) that is >= {MIN_GROUP_SCORE} SD "
         f"above the sample, beats the runner-up by {MIN_MARGIN}, is significant vs other cells (BH FDR < "
         f"{ANNOTATION_MAX_FDR}) and is backed by >= 1 significant marker; {named}/{n} cells named; a cell's "
         f"confidence = share of its {CONFIDENCE_NEIGHBORS} nearest cells (expression space) whose own top-scoring "
         f"type is the one called",
+        *(["reported as broad cell classes, not types"] if broad else []),
         "types: " + ", ".join(f"{c['cluster']}={c['cell_type']} ({c['n_cells']})" for c in clusters),
     ]
     return cell_types, confidences, clusters, reasoning

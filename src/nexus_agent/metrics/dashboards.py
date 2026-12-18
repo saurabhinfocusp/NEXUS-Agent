@@ -89,6 +89,36 @@ def latency_by_agent(dsn: str) -> dict[str, dict]:
     return result
 
 
+def step_duration_by_agent(dsn: str) -> dict[str, dict]:
+    """Per-agent step duration, measured around each node call
+    (`graph/build.py::_with_message_logging`'s `duration_ms`) rather than
+    inferred from gaps between messages. Rows written before the column
+    existed are skipped."""
+    from nexus_agent.shared.migrations import ensure_schema
+
+    ensure_schema(dsn)
+    with psycopg.connect(dsn, autocommit=True, row_factory=dict_row) as conn:
+        rows = conn.execute(
+            """
+            SELECT from_agent, avg(duration_ms) AS mean_ms,
+                   percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) AS p95_ms,
+                   count(*) AS n
+            FROM message_log WHERE duration_ms IS NOT NULL GROUP BY from_agent
+            """
+        ).fetchall()
+    return {
+        r["from_agent"]: {"mean_seconds": r["mean_ms"] / 1000.0, "p95_seconds": r["p95_ms"] / 1000.0, "n": r["n"]}
+        for r in rows
+    }
+
+
+def run_queue_depth(dsn: str) -> dict[str, int]:
+    """`pipeline_runs` by status -- pending is the queue's backlog."""
+    with psycopg.connect(dsn, autocommit=True, row_factory=dict_row) as conn:
+        rows = conn.execute("SELECT status, count(*) AS n FROM pipeline_runs GROUP BY status").fetchall()
+    return {r["status"]: int(r["n"]) for r in rows}
+
+
 def confidence_distribution(dsn: str) -> dict[str, dict]:
     """Per-agent confidence distribution summary (mean/min/max/n)."""
     with psycopg.connect(dsn, autocommit=True, row_factory=dict_row) as conn:
@@ -149,5 +179,21 @@ def prometheus_exposition(dsn: str) -> str:
     lines.append("# TYPE nexus_latency_p95_seconds gauge")
     for agent, stats in latency_stats.items():
         lines.append(f'nexus_latency_p95_seconds{{agent="{agent}"}} {stats["p95_seconds"]}')
+
+    lines.append("# HELP nexus_step_duration_mean_seconds Mean measured step duration per agent, seconds")
+    lines.append("# TYPE nexus_step_duration_mean_seconds gauge")
+    lines.append("# HELP nexus_step_duration_p95_seconds P95 measured step duration per agent, seconds")
+    lines.append("# TYPE nexus_step_duration_p95_seconds gauge")
+    for agent, stats in step_duration_by_agent(dsn).items():
+        lines.append(f'nexus_step_duration_mean_seconds{{agent="{agent}"}} {stats["mean_seconds"]}')
+        lines.append(f'nexus_step_duration_p95_seconds{{agent="{agent}"}} {stats["p95_seconds"]}')
+
+    lines.append("# HELP nexus_runs Pipeline runs by status (pending = queue backlog)")
+    lines.append("# TYPE nexus_runs gauge")
+    try:
+        for status, n in run_queue_depth(dsn).items():
+            lines.append(f'nexus_runs{{status="{status}"}} {n}')
+    except psycopg.errors.UndefinedTable:
+        pass  # no webapp runs table in this database
 
     return "\n".join(lines) + "\n"

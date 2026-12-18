@@ -17,7 +17,8 @@ import uuid
 from nexus_agent.agents.common import latest_message_from
 from nexus_agent.graph.build import compile_with_postgres
 from nexus_agent.shared.schemas import AgentName, AnalyticalGoal
-from nexus_agent.webapp.runs import mark_done, mark_failed, mark_running
+from nexus_agent.governance import GovernanceViolation, RunHalted
+from nexus_agent.webapp.runs import mark_done, mark_failed, mark_halted, mark_running
 
 logger = logging.getLogger(__name__)
 
@@ -104,21 +105,28 @@ def run_pipeline_job(
     run_id: uuid.UUID,
     task_id: uuid.UUID,
     sample_id: str,
-    image_uri: str,
+    image_uri: str | None,
     expression_uri: str,
     run_spatial_analysis: bool = False,
     run_enrichment_analysis: bool = False,
     question: str | None = None,
     tissue: str | None = None,
+    reference_uri: str | None = None,
+    reference_label_key: str | None = None,
+    resolution: str | None = None,
 ) -> None:
     mark_running(dsn, run_id)
     try:
         goal = AnalyticalGoal(
             sample_id=sample_id,
-            modalities=["image", "expression"],
+            # No image: expression-only (Vision is not planned).
+            modalities=["image", "expression"] if image_uri else ["expression"],
             run_spatial_analysis=run_spatial_analysis,
             run_enrichment_analysis=run_enrichment_analysis,
             tissue=tissue,
+            reference_uri=reference_uri,
+            reference_label_key=reference_label_key or "cell_type",
+            resolution=resolution,
         )
         goal, out_of_scope = _apply_question(goal, question, run_id)
         initial_state = {
@@ -139,6 +147,12 @@ def run_pipeline_job(
         verdict, claims = summarize_result(result)
         report_html = with_scope_notice(result.get("report_html"), out_of_scope)
         mark_done(dsn, run_id, verdict=verdict, claims=claims, report_html=report_html)
+    except RunHalted as halt:
+        logger.warning("pipeline run %s halted: %s", run_id, halt)
+        mark_halted(dsn, run_id, str(halt))
+    except GovernanceViolation as violation:
+        logger.error("pipeline run %s stopped: %s", run_id, violation)
+        mark_failed(dsn, run_id, str(violation))
     except Exception as exc:  # noqa: BLE001
         logger.exception("pipeline run %s failed", run_id)
         mark_failed(dsn, run_id, str(exc))
