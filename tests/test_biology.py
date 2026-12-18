@@ -165,6 +165,27 @@ def test_falls_back_to_stub_claim_when_no_backend_is_reachable(monkeypatch):
     assert any("no enrichment backend was reachable" in line for line in envelope.payload["reasoning"])
 
 
+def test_a_library_that_fails_to_load_is_recorded_in_the_payload(monkeypatch):
+    """A skipped library changes which terms a run can report, so it must
+    be visible in the payload, not only in a reasoning line."""
+    _patch_network_backends(monkeypatch)
+    from nexus_agent.analysis import enrichment
+
+    working = enrichment.fetch_library
+
+    def one_fails(name, organism):
+        if name == "Reactome_2022":
+            raise FileNotFoundError("Enrichr.Reactome_2022.gmt.tmp")
+        return working(name, organism)
+
+    monkeypatch.setattr("nexus_agent.analysis.enrichment.fetch_library", one_fails)
+    envelope = _run(monkeypatch)
+
+    skipped = envelope.payload["analysis"]["libraries_skipped"]
+    assert list(skipped) == ["Reactome_2022"] and "FileNotFoundError" in skipped["Reactome_2022"]
+    assert not any(c["source_db"] == "Enrichr:Reactome_2022" for c in envelope.payload["claims"])
+
+
 def test_structureless_data_has_nothing_to_test(monkeypatch):
     _patch_network_backends(monkeypatch)
     rng = np.random.default_rng(0)

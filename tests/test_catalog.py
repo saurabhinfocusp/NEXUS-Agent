@@ -172,3 +172,84 @@ def test_lookups_are_cached_and_usage_recorded_once_per_run(monkeypatch):
 
     governed(AgentName.BIOLOGY, node)({"run_id": uuid.uuid4()})
     assert len(calls) == 1 and len(recorded) == 1
+
+
+# ---------------------------------------------------------------------------
+# live fetches: concurrent processes must not make a run skip a library
+# ---------------------------------------------------------------------------
+
+
+def _gseapy_like_download(cache_dir):
+    """Mimics gseapy 1.3's `download_libraries`: stream into one shared
+    `<cache>/Enrichr.<name>.gmt.tmp` and rename it into place."""
+    import os
+    import time
+
+    def get_library(name, organism):
+        final = os.path.join(cache_dir, f"Enrichr.{name}.gmt")
+        with open(final + ".tmp", "w") as out:
+            out.write("Apoptosis\t\tCASP3\tBAX\n")
+            time.sleep(0.3)
+        os.replace(final + ".tmp", final)
+        return {"Apoptosis": ["CASP3", "BAX"]}
+
+    return get_library
+
+
+def _fetch_in_child(fetch, queue):
+    try:
+        fetch("Reactome_2022", "Human")
+        queue.put("ok")
+    except Exception as exc:  # noqa: BLE001 -- reported to the parent
+        queue.put(type(exc).__name__)
+
+
+def _fetch_concurrently(fetch, n=4) -> list[str]:
+    import multiprocessing
+
+    ctx = multiprocessing.get_context("fork")  # children inherit the monkeypatches
+    queue = ctx.Queue()
+    procs = [ctx.Process(target=_fetch_in_child, args=(fetch, queue)) for _ in range(n)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(30)
+    return sorted(queue.get(timeout=5) for _ in procs)
+
+
+def test_concurrent_live_fetches_of_one_library_all_succeed(monkeypatch, tmp_path):
+    import gseapy
+    import gseapy.utils
+
+    monkeypatch.setattr(gseapy.utils, "DEFAULT_CACHE_PATH", str(tmp_path))
+    fake = _gseapy_like_download(str(tmp_path))
+    monkeypatch.setattr(gseapy, "get_library", fake)
+    monkeypatch.setattr(enrichment, "LIBRARY_FETCH_ATTEMPTS", 1)  # the lock alone must prevent it
+
+    # Without the lock the shared temporary file collides...
+    assert "FileNotFoundError" in _fetch_concurrently(lambda n, o: fake(n, o))
+    # ...with it, every process gets the library.
+    assert _fetch_concurrently(enrichment.fetch_live_library.__wrapped__) == ["ok"] * 4
+
+
+def test_a_failed_live_fetch_is_retried_then_raised(monkeypatch, tmp_path):
+    import gseapy
+    import gseapy.utils
+
+    monkeypatch.setattr(gseapy.utils, "DEFAULT_CACHE_PATH", str(tmp_path))
+    monkeypatch.setattr(enrichment, "LIBRARY_FETCH_BACKOFF_SECONDS", 0.0)
+    calls = []
+
+    def flaky(name, organism):
+        calls.append(name)
+        if len(calls) == 1:
+            raise ConnectionError("reset")
+        return {"Apoptosis": ["CASP3"]}
+
+    monkeypatch.setattr(gseapy, "get_library", flaky)
+    assert enrichment.fetch_live_library.__wrapped__("X", "Human") == {"Apoptosis": ["CASP3"]}
+    assert len(calls) == 2
+
+    monkeypatch.setattr(gseapy, "get_library", lambda name, organism: (_ for _ in ()).throw(ConnectionError("down")))
+    with pytest.raises(ConnectionError):
+        enrichment.fetch_live_library.__wrapped__("X", "Human")

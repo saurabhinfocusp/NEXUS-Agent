@@ -132,18 +132,22 @@ def _term_confidence(overlap: list[str], markers: list[dict]) -> float:
 
 def _run_enrichr_local(
     groups: dict[str, list[dict]], background: list[str], species: str, detection
-) -> tuple[list[EnrichmentClaim], list[str], int]:
-    """Returns `(claims, reasoning, number of libraries that loaded)`."""
+) -> tuple[list[EnrichmentClaim], list[str], int, dict[str, str]]:
+    """Returns `(claims, reasoning, number of libraries that loaded,
+    {skipped library: why})`. A skipped library changes which terms a run
+    can report, so it is returned for the payload, not only logged."""
     from nexus_agent.analysis import enrichment
     from nexus_agent.analysis.enrichment import CROSS_SPECIES_LIBRARIES, libraries_for
 
     reasoning: list[str] = []
     organism = "Mouse" if species == "mouse" else "Human"
     libraries = {}
+    skipped: dict[str, str] = {}
     for library in libraries_for(species):
         try:
             libraries[library] = enrichment.fetch_library(library, organism)
         except Exception as exc:  # noqa: BLE001 -- network-dependent
+            skipped[library] = f"{type(exc).__name__}: {exc}"[:300]
             reasoning.append(f"Enrichr library {library} unavailable ({exc}); skipped")
     queries = {group: [m["gene"] for m in markers] for group, markers in groups.items()}
     claims = [
@@ -170,7 +174,7 @@ def _run_enrichr_local(
             f"terms kept at FDR < {ENRICHMENT_MAX_FDR}, corrected over all libraries and groups together; background "
             f"= the measured genes each library annotates (of {len(background)}), weighted for detection bias"
         )
-    return claims, reasoning, len(libraries)
+    return claims, reasoning, len(libraries), skipped
 
 
 def _string_interaction_support(genes: list[str], species: str = "human") -> tuple[dict | None, str]:
@@ -227,8 +231,9 @@ def _run_enrichment(state: RunState, expression_uri: str) -> tuple[list[Enrichme
         return [], 0.5, reasoning, summary
 
     detection = np.asarray((adata.X > 0).mean(axis=0)).ravel()
-    claims, enrichr_reasoning, libraries_loaded = _run_enrichr_local(groups, background, species, detection)
+    claims, enrichr_reasoning, libraries_loaded, skipped = _run_enrichr_local(groups, background, species, detection)
     reasoning.extend(enrichr_reasoning)
+    summary["libraries_skipped"] = skipped
     claims.sort(key=lambda c: c.fdr)
 
     string_genes = [m["gene"] for ms in groups.values() for m in ms[:5]]

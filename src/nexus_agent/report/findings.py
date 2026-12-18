@@ -35,6 +35,15 @@ from collections import defaultdict
 from nexus_agent.report.build import _TIER_LABELS, _TIER_STYLES, _tier_for
 
 N_MARKERS_SHOWN = 10
+# Markers are tested between groups that were found from the same cells, so
+# their FDRs are smaller than a valid test would give
+# (scripts/eval_marker_selection.py: count splitting kept 22-73% of
+# significant genes on real data). Reports call it what it is.
+MARKER_FDR_NOTE = (
+    "Marker FDRs rank genes within a niche. The niches were found from the same cells, so these values "
+    "are smaller than a valid test would give and are not evidence on their own; stability is the share of "
+    "resamples in which a gene stays a marker."
+)
 N_PATHWAYS_SHOWN = 6
 N_INTERACTIONS_SHOWN = 6
 
@@ -330,7 +339,7 @@ def _niche_card(niche: dict, ctx: dict) -> str:
     if annotation.get("evidence_genes"):
         identity_text += (
             f' <span class="nx-muted">(markers {_e(", ".join(annotation["evidence_genes"]))}; '
-            f"FDR {_sci(annotation.get('fdr'))})</span>"
+            f"ranking FDR {_sci(annotation.get('fdr'))})</span>"
         )
     composition = niche.get("composition") or {}
     composition_text = ", ".join(f"{_e(k)} {v:.0%}" for k, v in composition.items()) or "n/a"
@@ -341,7 +350,7 @@ def _niche_card(niche: dict, ctx: dict) -> str:
         for m in niche.get("markers", [])[:N_MARKERS_SHOWN]
     )
     markers_html = (
-        f"<table><tr><th>marker</th><th>log2FC</th><th>FDR</th><th>stability</th></tr>{marker_rows}</table>"
+        f"<table><tr><th>marker</th><th>log2FC</th><th>ranking FDR</th><th>stability</th></tr>{marker_rows}</table>"
         if marker_rows
         else "<p>no significant markers</p>"
     )
@@ -472,7 +481,8 @@ def export_tables(ctx: dict) -> dict[str, tuple[list[str], list[list]]]:
     ]
     tables = {
         "cells.csv": (["cell_id", "cell_type", "cell_type_confidence", "niche", "niche_confidence"], cell_rows),
-        "markers.csv": (["group", "gene", "log2fc", "fdr", "stability"], marker_rows),
+        # "ranking_fdr": computed on the groups it describes (MARKER_FDR_NOTE).
+        "markers.csv": (["group", "gene", "log2fc", "ranking_fdr", "stability"], marker_rows),
         "pathways.csv": (["group", "pathway", "library", "p_value", "fdr", "odds_ratio", "genes", "confidence"], pathway_rows),
         "interactions.csv": (["source_niche", "target_niche", "ligand", "receptor", "mean", "fdr"], interaction_rows),
     }
@@ -534,7 +544,7 @@ def render_findings_html(ctx: dict, *, map_png: bytes | None = None) -> str:
     if niches:
         reportable = [n for n in niches if _reportable(n, ctx["flagged_niches"])]
         weak = [n for n in niches if not _reportable(n, ctx["flagged_niches"])]
-        parts.append("<section><h2>Niches</h2>" + "".join(_niche_card(n, ctx) for n in sorted(reportable, key=lambda n: -n["confidence"])))
+        parts.append(f"<section><h2>Niches</h2><p class=\"nx-muted\">{_e(MARKER_FDR_NOTE)}</p>" + "".join(_niche_card(n, ctx) for n in sorted(reportable, key=lambda n: -n["confidence"])))
         if weak:
             parts.append(
                 "<details><summary>Niches not reported as findings (too small or unstable)</summary>"

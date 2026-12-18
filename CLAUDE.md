@@ -298,7 +298,14 @@ special-casing an agent, or the benchmark stops measuring what runs.
 - `tests/conftest.py` makes OmniPath (ligand-receptor pairs) fail in every
   non-integration test; Enrichr libraries are mocked through
   `analysis.enrichment.fetch_library` (its live fetch,
-  `fetch_live_library`, is `lru_cache`d per process).
+  `fetch_live_library`, is `lru_cache`d per process and file-locked per
+  library: gseapy downloads through one shared `.gmt.tmp` path, and
+  concurrent fetches made the losing run skip the library). Biology records
+  skipped libraries in `payload["analysis"]["libraries_skipped"]`;
+  `run_comparison.py --catalog-mode prefer` reads pinned snapshots instead.
+- Terms with more than `MAX_SET_SIZE_IN_LIBRARY` (500) genes *in the
+  library* are never tested: capping only the measured members let a small
+  panel report ontology parents and root terms ("REACTOME root term").
 
 ### Real vs. stub dual path
 

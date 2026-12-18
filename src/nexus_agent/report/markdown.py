@@ -26,6 +26,7 @@ from collections import Counter
 from nexus_agent.report.build import _TIER_LABELS, Report, _tier_for
 from nexus_agent.report.findings import (
     N_INTERACTIONS_SHOWN,
+    MARKER_FDR_NOTE,
     N_MARKERS_SHOWN,
     N_PATHWAYS_SHOWN,
     LITERATURE_ABOUT,
@@ -202,7 +203,7 @@ def _niche_section(niche: dict, ctx: dict) -> list[str]:
     if markers:
         out += [
             _table(
-                ["marker", "log2FC", "FDR", "stability"],
+                ["marker", "log2FC", "ranking FDR", "stability"],
                 [[_md(m["gene"]), f"{m['logfc']:.2f}", _sci(m["padj"]), _pct(m.get("stability"))] for m in markers],
             ),
             "",
@@ -242,7 +243,7 @@ def _niches(ctx: dict) -> list[str]:
         return []
     reportable = sorted((n for n in niches if _reportable(n, ctx["flagged_niches"])), key=lambda n: -n["confidence"])
     weak = [n for n in niches if not _reportable(n, ctx["flagged_niches"])]
-    out = ["## Niches", ""]
+    out = ["## Niches", "", f"*{_md(MARKER_FDR_NOTE)}*", ""]
     for n in reportable:
         out += _niche_section(n, ctx)
     if weak:

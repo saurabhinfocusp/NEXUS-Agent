@@ -480,3 +480,7 @@ after a fine-tuning cycle, not just logged. See
 verification found and fixed (the fusion transformer's base needed a fixed
 seed to be reproducible across runs) and for the disclosed scope of the
 LoRA implementation itself.
+
+## Licence
+
+MIT; see [LICENSE](LICENSE). Copyright (c) 2026 Infocusp.

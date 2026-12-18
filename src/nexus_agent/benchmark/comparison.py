@@ -992,6 +992,10 @@ def end_to_end(
         "spatially_structured": analysis.get("spatially_structured"),
         "n_interactions": len(analysis.get("communication", [])),
         "n_pathways": len(pathways),
+        # A library that failed to load changes which terms a run can report.
+        "libraries_skipped": sorted(((biology.payload.get("analysis") or {}).get("libraries_skipped") or {}))
+        if biology
+        else [],
         "top_pathways": [f"{c['group']}: {c['pathway']}" for c in pathways[:5]],
         "flags": [f"{f['subject']}: {f['message']}" for f in (critic.payload.get("plausibility") or {}).get("flags", [])]
         if critic

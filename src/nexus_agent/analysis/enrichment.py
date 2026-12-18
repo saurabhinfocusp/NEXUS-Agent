@@ -7,8 +7,8 @@ sample does -- a 161-gene hypothalamus panel comes back enriched for
 neuroactive ligand-receptor interaction and addiction pathways on any
 input. The correct background is the genes that were *measured*.
 
-So libraries are fetched once (`gseapy.get_library`, cached per process)
-and tested locally: a one-sided hypergeometric test of the query genes
+So libraries are fetched once (`gseapy.get_library`, cached per process,
+or read from the data catalog's pinned snapshot) and tested locally: a one-sided hypergeometric test of the query genes
 against each gene set, both restricted to the measured genes that the
 library annotates at all, with Benjamini-Hochberg FDR across all terms
 tested. Only terms with `FDR < ENRICHMENT_MAX_FDR` are reported.
@@ -32,6 +32,10 @@ genes' weights imply. The benchmark's "matched" design measures this
 (`benchmark/comparison.py::enrichment_false_positives`); lists drawn evenly
 from the background cannot, because they satisfy the test's null exactly.
 
+Terms with more than `MAX_SET_SIZE_IN_LIBRARY` genes in the library are not
+tested, whatever the panel measures of them: ontology parents and root terms
+are too generic to describe a niche.
+
 Every library and every group of a run is corrected together
 (`enrich_groups`), so the FDR is the run's, not one library's.
 
@@ -44,11 +48,16 @@ discloses as a limitation.
 
 from __future__ import annotations
 
+import logging
+import os
+import time
 from functools import lru_cache
 
 import numpy as np
 
 from nexus_agent.analysis.species import Species, symbol_key
+
+logger = logging.getLogger(__name__)
 
 ENRICHMENT_MAX_FDR = 0.05
 MIN_OVERLAP = 2
@@ -56,6 +65,11 @@ MIN_OVERLAP = 2
 # power; larger than the max are too generic to say anything.
 MIN_SET_SIZE_IN_BACKGROUND = 3
 MAX_SET_SIZE_IN_BACKGROUND = 500
+# The same cap on the term's size in the library itself. Counting only the
+# measured members lets a 161-gene panel test "Signal Transduction" (2,465
+# genes in Reactome) or another ontology parent as if it were specific; such
+# umbrella and root terms ("REACTOME root term") say nothing about a niche.
+MAX_SET_SIZE_IN_LIBRARY = 500
 # Smoothing of the detection-bias weights, as a share of the measured genes,
 # and the smallest weight relative to the largest.
 WEIGHT_BANDWIDTH = 0.02
@@ -81,13 +95,50 @@ def catalog_name(name: str, organism: str) -> str:
     return f"enrichr/{organism}/{name}"
 
 
+LIBRARY_FETCH_ATTEMPTS = 3
+LIBRARY_FETCH_BACKOFF_SECONDS = 2.0
+
+
+def _library_lock_path(name: str) -> str:
+    """gseapy streams every download into `~/.cache/gseapy/Enrichr.<name>.gmt.tmp`
+    and renames it -- one path per library name, shared by every process and
+    by both organisms. Two processes fetching the same library at once
+    collide: the second rename finds the file gone, raises, and Biology
+    skips the library, so a run's pathways depended on what else was
+    running. The lock sits beside that file."""
+    from gseapy.utils import DEFAULT_CACHE_PATH
+
+    os.makedirs(DEFAULT_CACHE_PATH, exist_ok=True)
+    return os.path.join(DEFAULT_CACHE_PATH, f".nexus-Enrichr.{name}.lock")
+
+
 @lru_cache(maxsize=16)
 def fetch_live_library(name: str, organism: str) -> dict[str, list[str]]:
     """The raw `{term: genes}` from Enrichr. Network on first call per
-    process."""
+    process. Fetches of the same library are serialized across processes on
+    this machine (`_library_lock_path`) and retried; the last failure is
+    raised. Live data still changes over time: pin it with
+    `scripts/snapshot_reference_data.py` and `DATA_CATALOG_MODE`."""
+    import fcntl
+
     import gseapy as gp
 
-    return {term: list(genes) for term, genes in gp.get_library(name=name, organism=organism).items()}
+    with open(_library_lock_path(name), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            for attempt in range(1, LIBRARY_FETCH_ATTEMPTS + 1):
+                try:
+                    library = gp.get_library(name=name, organism=organism)
+                    return {term: list(genes) for term, genes in library.items()}
+                except Exception:
+                    if attempt == LIBRARY_FETCH_ATTEMPTS:
+                        raise
+                    logger.warning("fetching Enrichr library %s (%s) failed, attempt %d of %d; retrying",
+                                   name, organism, attempt, LIBRARY_FETCH_ATTEMPTS, exc_info=True)
+                    time.sleep(LIBRARY_FETCH_BACKOFF_SECONDS * attempt)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+    raise AssertionError("unreachable")
 
 
 def fetch_library(name: str, organism: str) -> dict[str, tuple[str, ...]]:
@@ -169,6 +220,8 @@ def _term_tests(
 
     rows, n_tested = [], 0
     for term, genes in gene_sets.items():
+        if len(set(genes)) > MAX_SET_SIZE_IN_LIBRARY:
+            continue
         members = set(genes) & universe
         set_size = len(members)
         if not (MIN_SET_SIZE_IN_BACKGROUND <= set_size <= MAX_SET_SIZE_IN_BACKGROUND):

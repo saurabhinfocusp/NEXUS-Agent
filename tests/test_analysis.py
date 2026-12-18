@@ -64,6 +64,22 @@ def test_over_representation_uses_the_measured_annotated_genes_as_background():
     assert all(r["term"] != "Unrelated" for r in rows)  # zero overlap is never reported
 
 
+def test_umbrella_terms_are_not_tested_however_few_of_their_genes_were_measured():
+    """A root or parent term ('REACTOME root term', 'Signal Transduction')
+    is too generic to describe a niche. On a small panel only a few of its
+    genes are measured, so a cap on measured members alone let it through."""
+    from nexus_agent.analysis.enrichment import MAX_SET_SIZE_IN_LIBRARY
+
+    background = [f"G{i}" for i in range(50)]
+    query = ["G0", "G1", "G2", "G3"]
+    umbrella = tuple(["G0", "G1", "G2", "G3"] + [f"X{i}" for i in range(MAX_SET_SIZE_IN_LIBRARY)])
+    specific = ("G0", "G1", "G2", "G3", "G4")
+    rows = over_representation(query, background, {"REACTOME root term": umbrella, "Specific": specific,
+                                                   "Other": tuple(f"G{i}" for i in range(20, 40))})
+
+    assert [r["term"] for r in rows] == ["Specific"]
+
+
 def test_all_measured_genes_universe_is_available_for_the_benchmark_only():
     background = [f"G{i}" for i in range(50)]
     gene_sets = {

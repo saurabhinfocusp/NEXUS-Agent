@@ -53,6 +53,11 @@ def main() -> None:
         help="with --end-to-end, keep each run's message/evidence/escalation rows in the shared database "
              "(default: deleted once the run's report is saved)",
     )
+    parser.add_argument(
+        "--catalog-mode", choices=["off", "prefer", "required"], default=None,
+        help="with --end-to-end, read Enrichr/OmniPath/markers from the data catalog's pinned snapshots "
+             "(scripts/snapshot_reference_data.py) instead of fetching live; default: DATA_CATALOG_MODE",
+    )
     parser.add_argument("--experiments", default="ABCEF", help="letters to run (D also needs --end-to-end)")
     parser.add_argument("--c2s", action="store_true",
                         help="add C2S-Scale (Gemma-2 2B) to B; needs a GPU and downloads ~6 GB once")
@@ -60,6 +65,12 @@ def main() -> None:
                         help="D with the tissue image too (Visium-family data whose spots are registered to it)")
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
+    if args.catalog_mode is not None:
+        from nexus_agent.data import catalog
+        from nexus_agent.shared.config import settings
+
+        settings.data_catalog_mode = args.catalog_mode
+        catalog.clear_caches()
 
     names = args.datasets or list(cmp.PLATFORM_DATASETS if args.platforms else DATASETS)
     unknown = [n for n in names if n not in known]
